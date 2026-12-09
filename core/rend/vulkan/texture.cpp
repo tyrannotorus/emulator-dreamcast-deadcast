@@ -190,6 +190,12 @@ void Texture::UploadToGPU(int width, int height, const u8 *data, bool mipmapped,
 	vk::Format format;
 	u32 dataSize;
 	formatAndSize(width, height, mipmapsIncluded, format, dataSize);
+	if (hostCopy(mipmapped, mipmapsIncluded))
+	{
+		hostImage(width, height, format, mipmapped);
+		hostWriter()(data);
+		return;
+	}
 	bool isNew = true;
 	if (width != (int)extent.width || height != (int)extent.height
 			|| format != this->format || !this->image)
@@ -207,6 +213,12 @@ bool Texture::UploadToGPUBegin(int width, int height, bool mipmapped, bool mipma
 	vk::Format format;
 	u32 dataSize;
 	formatAndSize(width, height, mipmapsIncluded, format, dataSize);
+	if (hostCopy(mipmapped, mipmapsIncluded))
+	{
+		hostImage(width, height, format, mipmapped);
+		write = hostWriter();
+		return true;
+	}
 	const bool remake = width != (int)extent.width || height != (int)extent.height || format != this->format || !this->image;
 	if (remake ? tilingFor(width, height, format, dataSize, mipmapped) != vk::ImageTiling::eOptimal : !needsStaging)
 		return false;
@@ -215,6 +227,68 @@ bool Texture::UploadToGPUBegin(int width, int height, bool mipmapped, bool mipma
 	std::function<void(const void *)> writeImage = SetImageBegin(dataSize, remake, mipmapped && !mipmapsIncluded);
 	write = [writeImage](const u8 *data) { writeImage(data); };
 	return true;
+}
+
+// Deadcast: on the H700 (VulkanContext::HostImageCopy), a texture's data goes into its image from the CPU (malisx2's
+// VK_EXT_host_image_copy writes the image's 16x16 u-interleaved layout through its memory's mapping): through a
+// staging buffer, the GPU copied it with a fragment pass a texel a fragment whenever the image had been sampled before
+// (1.1 ms a 256 x 256 level), waiting for that work. Each upload gets a new image, the one before kept until the frames
+// in flight that sample it are done (deferDeleteResource), so the CPU never writes what the GPU reads. Not for
+// mipmaps made on the GPU (GenerateMipmaps blits) nor a render-to-texture's image (readOnlyImageView).
+bool Texture::hostCopy(bool mipmapped, bool mipmapsIncluded) const
+{
+	return VulkanContext::Instance()->HostImageCopy() && (!mipmapped || mipmapsIncluded) && !readOnlyImageView;
+}
+
+void Texture::hostImage(u32 width, u32 height, vk::Format format, bool mipmapped)
+{
+	if (image)
+		deferDeleteResource(VulkanContext::Instance());
+	stagingBufferData.reset();
+	this->extent = vk::Extent2D(width, height);
+	this->format = format;
+	mipmapLevels = 1;
+	if (mipmapped)
+		mipmapLevels += floor(log2(std::max(width, height)));
+	needsStaging = false;
+	CreateImage(vk::ImageTiling::eOptimal, vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eHostTransferEXT,
+			vk::ImageLayout::eUndefined, vk::ImageAspectFlagBits::eColor);
+}
+
+// writes the image hostImage made, from the data as UploadToGPU takes it: mipmaps from the 1 x 1 level up, each
+// right after the one before. Runs on the upload worker or here; the image is the texture's or, once replaced, kept
+// alive by deferDeleteResource until the frame the worker writes for is done.
+std::function<void(const u8 *)> Texture::hostWriter() const
+{
+	const vk::Device device = this->device;
+	const vk::Image image = *this->image;
+	const vk::Extent2D extent = this->extent;
+	const u32 levels = mipmapLevels;
+	const u32 texelBytes = format == vk::Format::eR8G8B8A8Unorm ? 4 : format == vk::Format::eR8Unorm ? 1 : 2;
+	return [device, image, extent, levels, texelBytes](const u8 *data) {
+		const vk::ImageSubresourceRange range(vk::ImageAspectFlagBits::eColor, 0, levels, 0, 1);
+		const vk::HostImageLayoutTransitionInfoEXT transition(image, vk::ImageLayout::eUndefined,
+				vk::ImageLayout::eShaderReadOnlyOptimal, range);
+		device.transitionImageLayoutEXT(transition);
+		std::array<vk::MemoryToImageCopyEXT, 12> regions;
+		if (levels > 1)
+		{
+			size_t offset = 0;
+			for (u32 i = 0; i < levels; i++)
+			{
+				regions[i] = vk::MemoryToImageCopyEXT(data + offset, 0, 0,
+						vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, levels - 1 - i, 0, 1),
+						vk::Offset3D(0, 0, 0), vk::Extent3D(1u << i, 1u << i, 1));
+				offset += ((size_t)1 << (2 * i)) * texelBytes;
+			}
+		}
+		else
+			regions[0] = vk::MemoryToImageCopyEXT(data, 0, 0, vk::ImageSubresourceLayers(vk::ImageAspectFlagBits::eColor, 0, 0, 1),
+					vk::Offset3D(0, 0, 0), vk::Extent3D(extent, 1));
+		const vk::CopyMemoryToImageInfoEXT info(vk::HostImageCopyFlagsEXT(), image, vk::ImageLayout::eShaderReadOnlyOptimal,
+				levels, regions.data());
+		device.copyMemoryToImageEXT(info);
+	};
 }
 
 // Deadcast: the tiling Init gives an image (optimal: written through a staging buffer)

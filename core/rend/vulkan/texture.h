@@ -82,6 +82,10 @@ private:
 	void CreateImage(vk::ImageTiling tiling, vk::ImageUsageFlags usage, vk::ImageLayout initialLayout,
 			vk::ImageAspectFlags aspectMask);
 	void GenerateMipmaps();
+	// Deadcast: the H700 (VulkanContext::HostImageCopy): the data written by the CPU into a new image each upload
+	bool hostCopy(bool mipmapped, bool mipmapsIncluded) const;
+	void hostImage(u32 width, u32 height, vk::Format format, bool mipmapped);
+	std::function<void(const u8 *)> hostWriter() const;
 
 	vk::Format format = vk::Format::eUndefined;
 	vk::Extent2D extent;

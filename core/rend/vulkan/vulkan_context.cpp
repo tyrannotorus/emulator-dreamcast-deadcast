@@ -174,13 +174,30 @@ bool VulkanContext::InitDevice()
 		if (!tryAddDeviceExtension(vk::KHRExternalMemoryFdExtensionName) || !tryAddDeviceExtension(vk::EXTExternalMemoryDmaBufExtensionName))
 			return false;
 		provokingVertexSupported = tryAddDeviceExtension(vk::EXTProvokingVertexExtensionName);
+		// Deadcast: the H700's driver (malisx2) writes textures from the CPU (Texture::hostCopy)
+		hostImageCopy = deadcast::device::h700();
+		if (hostImageCopy && (!tryAddDeviceExtension(vk::EXTHostImageCopyExtensionName)
+				|| !tryAddDeviceExtension(vk::KHRCopyCommands2ExtensionName)
+				|| !tryAddDeviceExtension(vk::KHRFormatFeatureFlags2ExtensionName)))
+		{
+			ERROR_LOG(RENDERER, "Vulkan: the driver has no VK_EXT_host_image_copy: not the pak's malisx2");
+			return false;
+		}
 
-		vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceProvokingVertexFeaturesEXT> featuresChainHelper;
+		vk::StructureChain<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceProvokingVertexFeaturesEXT,
+				vk::PhysicalDeviceHostImageCopyFeaturesEXT> featuresChainHelper;
 		vk::PhysicalDeviceFeatures2& featuresChain = featuresChainHelper.get();
 		auto& provokingVertexFeatures = featuresChainHelper.get<vk::PhysicalDeviceProvokingVertexFeaturesEXT>();
 		if (!provokingVertexSupported)
 			featuresChainHelper.unlink<vk::PhysicalDeviceProvokingVertexFeaturesEXT>();
+		if (!hostImageCopy)
+			featuresChainHelper.unlink<vk::PhysicalDeviceHostImageCopyFeaturesEXT>();
 		physicalDevice.getFeatures2(&featuresChain);
+		if (hostImageCopy && !featuresChainHelper.get<vk::PhysicalDeviceHostImageCopyFeaturesEXT>().hostImageCopy)
+		{
+			ERROR_LOG(RENDERER, "Vulkan: the driver has VK_EXT_host_image_copy without its feature");
+			return false;
+		}
 		const vk::PhysicalDeviceFeatures& features = featuresChain.features;
 		if (provokingVertexSupported)
 		{

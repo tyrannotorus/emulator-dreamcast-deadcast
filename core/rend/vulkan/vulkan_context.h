@@ -183,6 +183,8 @@ public:
 	// Deadcast: the H700 driver's (malisx2) vkCmdSetIndexRangeMALISX2, null elsewhere: the vertex range of the next
 	// indexed draw, which the driver otherwise reads from the indices in the buffer (Drawer::hintIndexRange)
 	PFN_vkCmdSetIndexRangeMALISX2 IndexRangeHint() const { return indexRangeHint; }
+	// Deadcast: VK_EXT_host_image_copy enabled (the H700's malisx2): textures written by the CPU (Texture::hostCopy)
+	bool HostImageCopy() const { return hostImageCopy; }
 	bool recreateSwapChainIfNeeded();
 	void addToFlight(Deletable *object) override {
 		inFlightObjects[GetCurrentImageIndex()].emplace_back(object);
@@ -242,6 +244,7 @@ private:
 	bool samplerAnisotropy = false;
 	bool vertexDepth = false;
 	PFN_vkCmdSetIndexRangeMALISX2 indexRangeHint = nullptr;
+	bool hostImageCopy = false;
 	float maxSamplerAnisotropy = 0.f;
 	bool provokingVertexSupported = false;
 	u32 vendorID = 0;
