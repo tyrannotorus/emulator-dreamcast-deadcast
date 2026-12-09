@@ -4,12 +4,14 @@
 #include "oslib/i18n.h"
 #include "chd.h"
 #include "oslib/oslib.h"
+#include "deadcast/device.h"
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 extern std::atomic<u32> perfDiscBlocked, perfDiscBlockedMaxUs;	// hw/pvr/spg.cpp
 
@@ -29,49 +31,120 @@ struct CHDDisc : Disc
 
 	void tryOpen(const char* file);
 
-	// Deadcast: reads are mostly sequential, so the next hunk is decompressed ahead on a thread of its own,
-	// into prefetch_mem. chd_read is not thread-safe: reading another hunk waits for the prefetch.
+	// Deadcast: reads are mostly sequential, so the hunks after the last ones read are decompressed ahead on a
+	// thread of its own, into a few slots: up to `ahead` of them after each of two streams (the H700: 16, a game
+	// streaming music beside its data served from them; the Brick: 1 after one stream, as it always was). chd_read
+	// is not thread-safe: only the prefetcher calls it, and a hunk not decompressed ahead is asked of it first
+	// (`urgent`).
 	static constexpr u32 NoHunk = ~0u;
-	u8 *prefetch_mem = nullptr;
+	struct Slot
+	{
+		u32 hunk = NoHunk;
+		bool ready = false;		// decompressed; else being decompressed (hunk set) or empty
+		u8 *mem = nullptr;
+	};
+	std::vector<Slot> slots;
+	u32 ahead = 1;
 	u32 totalHunks = 0;
 	std::mutex mutex;
 	std::condition_variable wake;		// for the prefetcher: a hunk wanted, or stopping
-	std::condition_variable done;		// for the reader: the prefetcher is done
+	std::condition_variable done;		// for the reader: a hunk decompressed
 	std::thread prefetcher;
-	u32 wanted = NoHunk;		// the hunk to decompress ahead
-	u32 prefetching = NoHunk;	// the hunk being decompressed ahead
-	u32 prefetched = NoHunk;	// the hunk in prefetch_mem
+	static constexpr int Streams = 2;
+	int streams = 1;
+	u32 next[Streams] = { NoHunk, NoHunk };	// each stream's first hunk to decompress ahead
+	int recent = 0;							// the stream read last
+	u32 urgent = NoHunk;	// the hunk the reader waits for
+	bool failed = false;	// the urgent hunk could not be read
 	bool stopping = false;
 
-	// hunk_mem holds hunk after this, else false. The time the caller waits for one not decompressed ahead (the
-	// prefetch of another hunk in flight, then the read) goes to the perf line.
+	Slot *slotOf(u32 hunk) {
+		for (Slot& slot : slots)
+			if (slot.hunk == hunk)
+				return &slot;
+		return nullptr;
+	}
+
+	// hunk_mem holds hunk after this, else false. The time the caller waits for one not decompressed ahead goes to
+	// the perf line.
 	bool readHunk(u32 hunk)
 	{
 		std::unique_lock<std::mutex> lock(mutex);
-		const bool ready = prefetched == hunk && prefetching == NoHunk;
-		const auto start = std::chrono::steady_clock::now();
-		done.wait(lock, [this] { return prefetching == NoHunk; });
-		if (prefetched == hunk)
+		Slot *slot = slotOf(hunk);
+		if (slot == nullptr || !slot->ready)
 		{
-			std::swap(hunk_mem, prefetch_mem);
-			prefetched = NoHunk;
-		}
-		else if (chd_read(chd, hunk, hunk_mem) != CHDERR_NONE)
-			return false;
-		if (!ready)
-		{
+			const auto start = std::chrono::steady_clock::now();
+			urgent = hunk;
+			failed = false;
+			wake.notify_one();
+			done.wait(lock, [&] { slot = slotOf(hunk); return (slot != nullptr && slot->ready) || failed; });
+			urgent = NoHunk;
 			const u32 us = (u32)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
 			perfDiscBlocked++;
 			u32 max = perfDiscBlockedMaxUs.load(std::memory_order_relaxed);
 			while (us > max && !perfDiscBlockedMaxUs.compare_exchange_weak(max, us))
 				;
+			if (failed)
+				return false;
 		}
-		if (hunk + 1 < totalHunks)
-		{
-			wanted = hunk + 1;
-			wake.notify_one();
-		}
+		// the slot's buffer becomes hunk_mem, the old one the slot's, empty
+		std::swap(hunk_mem, slot->mem);
+		slot->hunk = NoHunk;
+		slot->ready = false;
+		// the stream this read continues (it is in or just before its window), else the other one starts here
+		int stream = -1;
+		for (int i = 0; i < streams; i++)
+			if (next[i] != NoHunk && hunk + 1 >= next[i] && hunk < next[i] + ahead)
+				stream = i;
+		if (stream < 0)
+			stream = streams > 1 ? 1 - recent : 0;
+		next[stream] = hunk + 1;
+		recent = stream;
+		wake.notify_one();
 		return true;
+	}
+
+	int windowOf(u32 hunk) const {
+		for (int i = 0; i < streams; i++)
+			if (next[i] != NoHunk && hunk >= next[i] && hunk < next[i] + ahead)
+				return i;
+		return -1;
+	}
+
+	// the hunk to decompress now (the urgent one, else the first of the window not in a slot) and the slot for it
+	// (an empty one, else one holding a hunk outside the window), or false
+	bool pick(u32& hunk, Slot *& slot)
+	{
+		hunk = NoHunk;
+		if (urgent != NoHunk && slotOf(urgent) == nullptr)
+			hunk = urgent;
+		else
+			// the stream read last first
+			for (int k = 0; k < streams && hunk == NoHunk; k++)
+			{
+				const int i = k == 0 ? recent : 1 - recent;
+				if (next[i] != NoHunk)
+					for (u32 h = next[i]; h < next[i] + ahead && h < totalHunks; h++)
+						if (slotOf(h) == nullptr)
+						{
+							hunk = h;
+							break;
+						}
+			}
+		if (hunk == NoHunk)
+			return false;
+		slot = nullptr;
+		for (Slot& s : slots)
+		{
+			if (s.hunk == NoHunk)
+			{
+				slot = &s;
+				break;
+			}
+			if (s.ready && windowOf(s.hunk) < 0 && s.hunk != urgent)
+				slot = &s;
+		}
+		return slot != nullptr;
 	}
 
 	void prefetchLoop()
@@ -80,21 +153,27 @@ struct CHDDisc : Disc
 		std::unique_lock<std::mutex> lock(mutex);
 		while (true)
 		{
-			wake.wait(lock, [this] { return wanted != NoHunk || stopping; });
+			u32 hunk;
+			Slot *slot;
+			wake.wait(lock, [&] { return stopping || pick(hunk, slot); });
 			if (stopping)
 				break;
-			const u32 hunk = wanted;
-			wanted = NoHunk;
-			if (hunk == prefetched)
-				continue;
-			prefetching = hunk;
-			prefetched = NoHunk;
+			slot->hunk = hunk;
+			slot->ready = false;
+			u8 *mem = slot->mem;
 			lock.unlock();
-			const bool ok = chd_read(chd, hunk, prefetch_mem) == CHDERR_NONE;
+			const bool ok = chd_read(chd, hunk, mem) == CHDERR_NONE;
 			lock.lock();
-			prefetching = NoHunk;
 			if (ok)
-				prefetched = hunk;
+				slot->ready = true;
+			else
+			{
+				slot->hunk = NoHunk;
+				if (hunk == urgent)
+					failed = true;
+				else if (windowOf(hunk) >= 0)
+					next[windowOf(hunk)] = NoHunk;	// a bad hunk ahead: no more on that stream until its next read
+			}
 			done.notify_all();
 		}
 	}
@@ -111,7 +190,8 @@ struct CHDDisc : Disc
 			prefetcher.join();
 		}
 		delete[] hunk_mem;
-		delete[] prefetch_mem;
+		for (Slot& slot : slots)
+			delete[] slot.mem;
 
 		if (chd)
 			chd_close(chd);
@@ -216,7 +296,12 @@ void CHDDisc::tryOpen(const char* file)
 
 	hunkbytes = head->hunkbytes;
 	hunk_mem = new u8[hunkbytes];
-	prefetch_mem = new u8[hunkbytes];
+	ahead = deadcast::device::h700() ? 16 : 1;
+	streams = deadcast::device::h700() ? Streams : 1;
+	// one slot more than the windows: the reader takes a decompressed one while the next is filled
+	slots.resize(ahead * streams + 1);
+	for (Slot& slot : slots)
+		slot.mem = new u8[hunkbytes];
 	totalHunks = head->totalhunks;
 	prefetcher = std::thread([this] { prefetchLoop(); });
 	old_hunk=0xFFFFFFF;
