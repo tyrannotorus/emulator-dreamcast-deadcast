@@ -115,11 +115,14 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 			vk::SampleCountFlagBits::e1, vk::ImageTiling::eLinear, usage,
 			vk::SharingMode::eExclusive, nullptr, vk::ImageLayout::eUndefined, &external);
 	u32 held = 0;
+	vk::DeviceSize imageBytes = 0;
 	if (deadcast::device::h700() && fix.line_length != 0 && fix.line_length % 4 == 0 && imageWidth >= mode.xres)
 	{
 		// each page's first row where its image can be bound: the driver's alignment (4096 bytes, 300 rows of 640 x 480
 		// exactly; an RGSP's 480 rows of 720 are not) a whole number of lines. DEADUI_FB_PAGE_ROWS (tests only): more.
-		const vk::DeviceSize align = device.getImageMemoryRequirements(*device.createImageUnique(imageCreateInfo)).alignment;
+		const vk::MemoryRequirements probe = device.getImageMemoryRequirements(*device.createImageUnique(imageCreateInfo));
+		const vk::DeviceSize align = probe.alignment;
+		imageBytes = probe.size;
 		const u32 rowAlign = align > 1 ? (u32)(align / std::gcd<vk::DeviceSize>(align, fix.line_length)) : 1;
 		pageRows = (mode.yres + rowAlign - 1) / rowAlign * rowAlign;
 		if (const char *test = getenv("DEADUI_FB_PAGE_ROWS"); test != nullptr && (u32)atoi(test) > pageRows)
@@ -151,7 +154,9 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 		held = fix.line_length != 0 && mode.yres != 0 ? (u32)(fix.smem_len / ((size_t)fix.line_length * mode.yres)) : 0;
 	framePages = Pages;
 	const u32 rowsUsed = rowOf(Pages - 1) + mode.yres;
-	const vk::DeviceSize size = (vk::DeviceSize)fix.line_length * rowsUsed;
+	// the last page's image to its end as the driver sizes it (rounded up to its alignment: 2048 bytes past an RGSP's
+	// last row)
+	const vk::DeviceSize size = std::max((vk::DeviceSize)fix.line_length * rowsUsed, (vk::DeviceSize)fix.line_length * rowOf(Pages - 1) + imageBytes);
 	if (fix.line_length % 4 != 0 || imageWidth < mode.xres || Pages < 3 || size > fix.smem_len || mode.yres_virtual < rowsUsed)
 	{
 		char text[160];
