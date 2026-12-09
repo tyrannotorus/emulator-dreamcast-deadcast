@@ -1,5 +1,6 @@
 #version 450
-// Deadcast: the modifier volumes' fragment shader, compiled to SPIR-V by the build once for each DIV_POS_Z (0, 1)
+// Deadcast: the modifier volumes' fragment shader, compiled to SPIR-V by the build once for each DIV_POS_Z (0, 1),
+// and with VDEPTH (DIV_POS_Z 0): no depth written, the vertex shader's is the depth (poly.frag)
 precision highp float;
 precision highp int;
 
@@ -13,11 +14,13 @@ layout (push_constant) uniform pushBlock
 
 void main()
 {
+#ifndef VDEPTH
 #if DIV_POS_Z == 1
 	highp float w = 100000.0 / depth;
 #else
 	highp float w = 100000.0 * depth;
 #endif
 	gl_FragDepth = log2(1.0 + max(w, -0.999999)) / 34.0;
+#endif
 	FragColor = vec4(0.0, 0.0, 0.0, pushConstants.sp_ShaderColor);
 }

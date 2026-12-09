@@ -1,6 +1,6 @@
 #version 450
 // Deadcast: Naomi 2's polygons' vertex shader, compiled to SPIR-V by the build once for each pp_Gouraud
-// (0, 1) and pp_Texture (0, 1)
+// (0, 1) and pp_Texture (0, 1), with VDEPTH and without (poly.vert)
 #extension GL_GOOGLE_include_directive : require
 #if pp_Gouraud == 0
 #define INTERPOLATION flat
@@ -35,7 +35,11 @@ void wDivide(inout vec4 vpos)
 #endif
 	vtx_uv = vec3(vtx_uv.xy * vpos.z, vpos.z);
 	vpos.w = 1.0;
+#ifdef VDEPTH
+	vpos.z *= VDEPTH;	// as poly.vert's
+#else
 	vpos.z = 0.0;
+#endif
 }
 
 void main()

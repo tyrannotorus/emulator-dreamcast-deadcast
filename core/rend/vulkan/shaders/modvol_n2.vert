@@ -27,7 +27,11 @@ void wDivide(inout vec4 vpos)
 	vpos = uniformBuffer.ndcMat * vpos;
 	depth = vpos.z;
 	vpos.w = 1.0;
+#ifdef VDEPTH
+	vpos.z *= VDEPTH;	// as poly.vert's
+#else
 	vpos.z = 0.0;
+#endif
 }
 
 void main()

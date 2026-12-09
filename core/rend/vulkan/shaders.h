@@ -133,5 +133,5 @@ public:
 private:
 	vk::ShaderModule get(int index);
 
-	std::array<vk::UniqueShaderModule, 19> modules;
+	std::array<vk::UniqueShaderModule, 30> modules;
 };

@@ -53,7 +53,7 @@ void PipelineManager::CreateModVolPipeline(ModVolMode mode, int cullMode, bool n
 	vk::PipelineRasterizationStateCreateInfo pipelineRasterizationStateCreateInfo
 	(
 	  vk::PipelineRasterizationStateCreateFlags(),  // flags
-	  false,                                        // depthClampEnable
+	  GetContext()->VertexDepth(),                  // depthClampEnable (Deadcast: the vertex shaders' depth, clamped as gl_FragDepth was)
 	  false,                                        // rasterizerDiscardEnable
 	  vk::PolygonMode::eFill,                       // polygonMode
 	  cullMode == 3 ? vk::CullModeFlagBits::eBack
@@ -185,7 +185,7 @@ void PipelineManager::CreateDepthPassPipeline(int cullMode, bool naomi2)
 	vk::PipelineRasterizationStateCreateInfo pipelineRasterizationStateCreateInfo
 	(
 	  vk::PipelineRasterizationStateCreateFlags(),  // flags
-	  false,                                        // depthClampEnable
+	  GetContext()->VertexDepth(),                  // depthClampEnable (Deadcast: the vertex shaders' depth, clamped as gl_FragDepth was)
 	  false,                                        // rasterizerDiscardEnable
 	  vk::PolygonMode::eFill,                       // polygonMode
 	  cullMode == 3 ? vk::CullModeFlagBits::eBack
@@ -302,7 +302,7 @@ void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const Pol
 	vk::PipelineRasterizationStateCreateInfo pipelineRasterizationStateCreateInfo
 	(
 	  vk::PipelineRasterizationStateCreateFlags(),  // flags
-	  false,                                        // depthClampEnable
+	  GetContext()->VertexDepth(),                  // depthClampEnable (Deadcast: the vertex shaders' depth, clamped as gl_FragDepth was)
 	  false,                                        // rasterizerDiscardEnable
 	  vk::PolygonMode::eFill,                       // polygonMode
 	  pp.isp.CullMode == 3 ? vk::CullModeFlagBits::eBack

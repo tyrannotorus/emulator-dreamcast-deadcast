@@ -24,6 +24,15 @@
 #include "hw/pvr/pvr_mem.h"
 #include "rend/sorter.h"
 
+// Deadcast: the viewport; its depth range 0 to 1 for the vertex shaders' depth (VulkanContext::VertexDepth: 1/W, larger
+// nearer, as gl_FragDepth's log2 of it). Upstream's inverted range (1 to 0) only ever met a depth of 0 from the vertex
+// shaders, which the fragment shaders' replaced
+static vk::Viewport viewportFor(u32 width, u32 height)
+{
+	const bool vdepth = VulkanContext::Instance()->VertexDepth();
+	return vk::Viewport(0.0f, 0.0f, (float)width, (float)height, vdepth ? 0.0f : 1.0f, vdepth ? 1.0f : 0.0f);
+}
+
 TileClipping BaseDrawer::SetTileClip(vk::CommandBuffer cmdBuffer, u32 val, vk::Rect2D& clipRect)
 {
 	Rect rect;
@@ -576,7 +585,7 @@ vk::CommandBuffer TextureDrawer::BeginRenderPass()
 	const std::array<vk::ClearValue, 2> clear_colors = { vk::ClearColorValue(std::array<float, 4> { 0.f, 0.f, 0.f, 1.f }), vk::ClearDepthStencilValue { 0.f, 0 } };
 	commandBuffer.beginRenderPass(vk::RenderPassBeginInfo(rttPipelineManager->GetRenderPass(),	*framebuffers[GetCurrentImage()],
 			vk::Rect2D( { 0, 0 }, { width, height }), clear_colors), vk::SubpassContents::eInline);
-	commandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, (float)width, (float)height, 1.0f, 0.0f));
+	commandBuffer.setViewport(0, viewportFor(width, height));
 	Rect scissor = matrices.getBaseScissor();
 	baseScissor = vk::Rect2D(vk::Offset2D(scissor.origin.x, scissor.origin.y), vk::Extent2D(scissor.size.x, scissor.size.y));
 	commandBuffer.setScissor(0, baseScissor);
@@ -768,7 +777,7 @@ vk::CommandBuffer ScreenDrawer::BeginRenderPass()
 		currentCommandBuffer = commandBuffer;
 		renderPassStarted = true;
 	}
-	currentCommandBuffer.setViewport(0, vk::Viewport(0.0f, 0.0f, (float)viewport.width, (float)viewport.height, 1.0f, 0.0f));
+	currentCommandBuffer.setViewport(0, viewportFor(viewport.width, viewport.height));
 
 	matrices.CalcMatrices(rendContext, viewport.width, viewport.height);
 

@@ -1,6 +1,6 @@
 #version 450
 // Deadcast: the polygons' vertex shader, compiled to SPIR-V by the build once for each pp_Gouraud (0, 1)
-// and DIV_POS_Z (0, 1)
+// and DIV_POS_Z (0, 1), and once more for each pp_Gouraud with DIV_POS_Z 0 and VDEPTH (vulkan_context.h VertexDepth)
 #if pp_Gouraud == 0
 #define INTERPOLATION flat
 #else
@@ -39,7 +39,13 @@ void main()
 #if DIV_POS_Z != 1
 	vtx_uv.xy *= vpos.z;
 	vpos.w = 1.0;
-	vpos.z = 0.0;
+#ifdef VDEPTH
+	// the depth: 1/W, linear in screen space, so the rasterizer interpolates it exactly; times VDEPTH, the scale
+	// that puts 1/W = 1e-5 * (2^34 - 1) at 1, where poly.frag's log2 depth reached 1 (clamped above it, as there)
+	vpos.z *= VDEPTH;
+#else
+	vpos.z = 0.0;	// the depth is poly.frag's
+#endif
 #endif
 	gl_Position = vpos;
 }

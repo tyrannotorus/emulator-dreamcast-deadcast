@@ -189,6 +189,14 @@ bool VulkanContext::InitDevice()
 		}
 		samplerAnisotropy = features.samplerAnisotropy;
 		fragmentStoresAndAtomics = features.fragmentStoresAndAtomics;
+		// Deadcast: the depth from the vertex shaders on the H700 (VertexDepth), which clamps it: the depth clamp
+		// is enabled with the rest of what the device has (featuresChain)
+		vertexDepth = deadcast::device::h700();
+		if (vertexDepth && !features.depthClamp)
+		{
+			ERROR_LOG(RENDERER, "Vulkan: the GPU has no depth clamp, which the depth from the vertex shaders needs");
+			return false;
+		}
 
 		float queuePriority = 1.0f;
 		vk::DeviceQueueCreateInfo deviceQueueCreateInfo(vk::DeviceQueueCreateFlags(), graphicsQueueIndex, 1, &queuePriority);
@@ -311,6 +319,14 @@ void VulkanContext::CreateSwapChain()
 			SetWindowSize(0, 0);
 			throw InvalidVulkanContext();
 		}
+		// Deadcast: 1/W as the depth keeps its precision near and far only in a float depth buffer (VertexDepth)
+		if (vertexDepth && depthFormat != vk::Format::eD32SfloatS8Uint) {
+			ERROR_LOG(RENDERER, "Vulkan: depth format %d, not D32_SFLOAT_S8_UINT, which the depth from the vertex shaders needs",
+					(int)depthFormat);
+			SetWindowSize(0, 0);
+			throw InvalidVulkanContext();
+		}
+		NOTICE_LOG(RENDERER, "Vulkan: depth from the %s shaders", vertexDepth ? "vertex" : "fragment");
 
 	    // Render pass: into the page, written out for the display engine to read once its fence has signalled
 	    vk::AttachmentDescription attachmentDescription = vk::AttachmentDescription(vk::AttachmentDescriptionFlags(), Panel::format(), vk::SampleCountFlagBits::e1,

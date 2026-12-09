@@ -171,6 +171,10 @@ public:
 	u64 framesShown() override { return panel.framesShown(); }
 	bool showLastFrameAgain() override;
 	bool hasProvokingVertex() { return provokingVertexSupported; }
+	// Deadcast: the depth from the vertex shaders (1/W, scaled), the fragment shaders writing none, so the GPU tests
+	// depth before shading (shaders.cpp; a depth clamp and the viewport's depth range 0 to 1 go with it). The H700's
+	// Mali-G31 tests a shader that writes depth after shading it, every hidden fragment shaded in full
+	bool VertexDepth() const { return vertexDepth; }
 	bool recreateSwapChainIfNeeded();
 	void addToFlight(Deletable *object) override {
 		inFlightObjects[GetCurrentImageIndex()].emplace_back(object);
@@ -228,6 +232,7 @@ private:
 	bool optimalTilingSupported4444 = false;
 	bool fragmentStoresAndAtomics = false;
 	bool samplerAnisotropy = false;
+	bool vertexDepth = false;
 	float maxSamplerAnisotropy = 0.f;
 	bool provokingVertexSupported = false;
 	u32 vendorID = 0;
