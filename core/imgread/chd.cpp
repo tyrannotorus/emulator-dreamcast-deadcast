@@ -5,9 +5,13 @@
 #include "chd.h"
 #include "oslib/oslib.h"
 
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+
+extern std::atomic<u32> perfDiscBlocked, perfDiscBlockedMaxUs;	// hw/pvr/spg.cpp
 
 struct CHDDisc : Disc
 {
@@ -39,10 +43,13 @@ struct CHDDisc : Disc
 	u32 prefetched = NoHunk;	// the hunk in prefetch_mem
 	bool stopping = false;
 
-	// hunk_mem holds hunk after this, else false
+	// hunk_mem holds hunk after this, else false. The time the caller waits for one not decompressed ahead (the
+	// prefetch of another hunk in flight, then the read) goes to the perf line.
 	bool readHunk(u32 hunk)
 	{
 		std::unique_lock<std::mutex> lock(mutex);
+		const bool ready = prefetched == hunk && prefetching == NoHunk;
+		const auto start = std::chrono::steady_clock::now();
 		done.wait(lock, [this] { return prefetching == NoHunk; });
 		if (prefetched == hunk)
 		{
@@ -51,6 +58,14 @@ struct CHDDisc : Disc
 		}
 		else if (chd_read(chd, hunk, hunk_mem) != CHDERR_NONE)
 			return false;
+		if (!ready)
+		{
+			const u32 us = (u32)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+			perfDiscBlocked++;
+			u32 max = perfDiscBlockedMaxUs.load(std::memory_order_relaxed);
+			while (us > max && !perfDiscBlockedMaxUs.compare_exchange_weak(max, us))
+				;
+		}
 		if (hunk + 1 < totalHunks)
 		{
 			wanted = hunk + 1;

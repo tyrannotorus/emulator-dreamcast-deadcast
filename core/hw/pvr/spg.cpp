@@ -93,6 +93,8 @@ static std::atomic<u64> perfRenderUs;
 static std::atomic<u32> perfRenders, perfDraws, perfVertices, perfTextureRenders;
 static std::atomic<u32> perfTextureUpdates, perfTextureBytes, perfTextureAgain;
 std::atomic<u32> audioUnderruns;
+// Deadcast: the emulator thread's reads of the disc image that were not decompressed ahead (imgread/chd.cpp)
+std::atomic<u32> perfDiscBlocked, perfDiscBlockedMaxUs;
 std::atomic<u32> audioFramesIn, audioFramesOut, audioFillPermille;
 unsigned perfDrawCalls;
 static std::atomic<u64> perfGpuUs[2], perfGpuMaxUs[2], perfBlockedUs[3], perfProcessUs, perfRenderMaxUs;
@@ -339,7 +341,7 @@ static void perfVblank()
 	printf("Deadcast perf %6.1f s: vblank %5.2f/s %5.1f%% | rendered %5.2f/s skipped %5.2f/s | presented %5.2f/s longest %5.1f ms"
 			" | emu cpu %3.0f%% waits %3.0f%% | render cpu %3.0f%% | mmu flushes %u+%u misses %u"
 			" | renders %u (to textures %u) %.1f ms draws %u vertices %u | textures updated %u (%u KB, seen before %u) | audio underruns %u | aica reads %u writes %u waits %u %.1f%% | wait turns skipped %u | asleep %.1f%% | compiled %u in %.1f ms resets %u"
-			" | gpu scene %.2f ms max %.2f page %.2f ms max %.2f | render max %.1f ms process %.1f ms blocked gpu %.1f%% page %.1f%% parse %.1f%% | emu frames late %u max %.1f ms | gaps over 25 ms %u | shown %.2f/s repeats %u longest %.1f ms | aica cpu %.0f%% | audio in %.0f/s out %.0f/s fill %u | submit %.2f ms + page %.2f ms | code writes %u stores %u dropped %u\n",
+			" | gpu scene %.2f ms max %.2f page %.2f ms max %.2f | render max %.1f ms process %.1f ms blocked gpu %.1f%% page %.1f%% parse %.1f%% | emu frames late %u max %.1f ms | gaps over 25 ms %u | shown %.2f/s repeats %u longest %.1f ms | aica cpu %.0f%% | audio in %.0f/s out %.0f/s fill %u | submit %.2f ms + page %.2f ms | code writes %u stores %u dropped %u | disc blocked %u max %.1f ms\n",
 			(now - start) / 1e6, vblanks / secs, vblanks / secs / nominal * 100.0,
 			(FrameCount - frames) / secs, (fskip - skipped) / secs,
 			presented / secs, longest / 1000.0,
@@ -364,7 +366,8 @@ static void perfVblank()
 			audioFramesIn.exchange(0) / secs, audioFramesOut.exchange(0) / secs, audioFillPermille.load(),
 			perfSubmitUs[0].exchange(0) / 1000.0 / std::max(perfSubmits[0].exchange(0), 1u),
 			perfSubmitUs[1].exchange(0) / 1000.0 / std::max(perfSubmits[1].exchange(0), 1u),
-			bmStatCodeWrites, bmStatCodeStores, bmStatCodeDropped);
+			bmStatCodeWrites, bmStatCodeStores, bmStatCodeDropped,
+			perfDiscBlocked.exchange(0), perfDiscBlockedMaxUs.exchange(0) / 1000.0);
 	bmStatCodeWrites = bmStatCodeDropped = bmStatCodeStores = 0;
 	aicaCpu = aicaNow;
 	framesOver = 0;
