@@ -204,6 +204,16 @@ bool VulkanContext::InitDevice()
 		deviceCreateInfo.pNext = &featuresChain;
 		device = physicalDevice.createDeviceUnique(deviceCreateInfo);
 		VULKAN_HPP_DEFAULT_DISPATCHER.init(*device);
+		// Deadcast: the H700's driver is ours (malisx2), with its index range hint (IndexRangeHint)
+		if (deadcast::device::h700())
+		{
+			indexRangeHint = (PFN_vkCmdSetIndexRangeMALISX2)device->getProcAddr("vkCmdSetIndexRangeMALISX2");
+			if (indexRangeHint == nullptr)
+			{
+				ERROR_LOG(RENDERER, "Vulkan: the driver has no vkCmdSetIndexRangeMALISX2: not the pak's malisx2");
+				return false;
+			}
+		}
 
 		graphicsQueue = device->getQueue(graphicsQueueIndex, 0);
 

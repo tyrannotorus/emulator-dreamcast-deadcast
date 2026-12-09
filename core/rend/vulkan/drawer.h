@@ -26,6 +26,7 @@
 #include "pipeline.h"
 #include "shaders.h"
 #include "texture.h"
+#include "index_bounds.h"
 
 #include <memory>
 #include <vector>
@@ -287,6 +288,19 @@ private:
 			cmdBuffer.bindVertexBuffers(0, { curMainBuffer, curMainBuffer }, { 0, offsets.normalOffset });
 	}
 	void UploadMainBuffer(const VertexShaderUniforms& vertexUniforms, const FragmentShaderUniforms& fragmentUniforms);
+	// Deadcast: for the H700's driver (VulkanContext::IndexRangeHint), the range of the vertices that the indexed draw
+	// recorded next names, from the frame's own indices (cached memory; the index buffer holds a copy of them, bound
+	// once a frame): the driver otherwise reads them back from the buffer, uncached, ~95 ns an index
+	void hintIndexRange(const vk::CommandBuffer& cmdBuffer, u32 first, u32 count) const
+	{
+		if (indexRangeHint == nullptr || first + count > rendContext->idx.size())
+			return;
+		u32 lo;
+		const u32 end = deadcast_index_bounds(rendContext->idx.data() + first, count, &lo);
+		if (end != 0)
+			indexRangeHint((VkCommandBuffer)cmdBuffer, first, count, lo, end - 1);
+	}
+	PFN_vkCmdSetIndexRangeMALISX2 indexRangeHint = nullptr;
 
 	int imageIndex = 0;
 	struct {

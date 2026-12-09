@@ -208,6 +208,7 @@ void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 		descriptorSets.bindPerPolyDescriptorSets(cmdBuffer, poly, index, curMainBuffer, offset, offsets.lightsOffset,
 				listType == ListType_Punch_Through);
 	}
+	hintIndexRange(cmdBuffer, first, count);
 	cmdBuffer.drawIndexed(count, 1, first, 0, 0);
 	perfDrawCalls++;
 }
@@ -235,7 +236,10 @@ void Drawer::DrawSorted(const vk::CommandBuffer& cmdBuffer, const std::vector<So
 			bindPipeline(cmdBuffer, pipeline);
 			vk::Rect2D scissorRect;
 			SetTileClip(cmdBuffer, polyParam.tileclip, scissorRect);
-			cmdBuffer.drawIndexed(param.count, 1, rendContext->idx.size() + param.first, 0, 0);
+			// Deadcast: param.first is the triangles' place in the index list (sortTriangles); upstream's
+			// idx.size() + param.first was past its end
+			hintIndexRange(cmdBuffer, param.first, param.count);
+			cmdBuffer.drawIndexed(param.count, 1, param.first, 0, 0);
 		}
 	}
 }
@@ -348,6 +352,7 @@ void Drawer::DrawModVols(const vk::CommandBuffer& cmdBuffer, int first, int coun
 
 	pipeline = pipelineManager->GetModifierVolumePipeline(ModVolMode::Final, 0, false);
 	bindPipeline(cmdBuffer, pipeline);
+	hintIndexRange(cmdBuffer, 0, 4);
 	cmdBuffer.drawIndexed(4, 1, 0, 0, 0);
 }
 
@@ -440,6 +445,7 @@ bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture)
 	// Bind vertex and index buffers
 	bindVertices(cmdBuffer);
 	cmdBuffer.bindIndexBuffer(curMainBuffer, offsets.indexOffset, vk::IndexType::eUint32);
+	indexRangeHint = GetContext()->IndexRangeHint();
 
 	// Make sure to push constants even if not used
 	const std::array<float, 6> pushConstants = { 0, 0, 0, 0, 0, 0 };

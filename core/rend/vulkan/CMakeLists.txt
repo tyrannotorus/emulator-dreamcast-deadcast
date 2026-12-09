@@ -10,6 +10,8 @@ target_sources(${PROJECT_NAME} PRIVATE
         desc_set.h
         drawer.cpp
         drawer.h
+        index_bounds.cpp
+        index_bounds.h
         overlay.cpp
         overlay.h
         panel.cpp

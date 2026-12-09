@@ -92,6 +92,11 @@ public:
 
 struct ImDrawData;
 
+// Deadcast: malisx2's own command (core/deps/malisx2 mali_jm_cmd_draw_v7.c): every index of the next indexed draw,
+// the one at firstIndex for indexCount in the index buffer bound now, is in [minIndex, maxIndex], restart left out
+typedef void (VKAPI_PTR *PFN_vkCmdSetIndexRangeMALISX2)(VkCommandBuffer commandBuffer, uint32_t firstIndex,
+		uint32_t indexCount, uint32_t minIndex, uint32_t maxIndex);
+
 class VulkanContext : public GraphicsContext, public FlightManager
 {
 public:
@@ -175,6 +180,9 @@ public:
 	// depth before shading (shaders.cpp; a depth clamp and the viewport's depth range 0 to 1 go with it). The H700's
 	// Mali-G31 tests a shader that writes depth after shading it, every hidden fragment shaded in full
 	bool VertexDepth() const { return vertexDepth; }
+	// Deadcast: the H700 driver's (malisx2) vkCmdSetIndexRangeMALISX2, null elsewhere: the vertex range of the next
+	// indexed draw, which the driver otherwise reads from the indices in the buffer (Drawer::hintIndexRange)
+	PFN_vkCmdSetIndexRangeMALISX2 IndexRangeHint() const { return indexRangeHint; }
 	bool recreateSwapChainIfNeeded();
 	void addToFlight(Deletable *object) override {
 		inFlightObjects[GetCurrentImageIndex()].emplace_back(object);
@@ -233,6 +241,7 @@ private:
 	bool fragmentStoresAndAtomics = false;
 	bool samplerAnisotropy = false;
 	bool vertexDepth = false;
+	PFN_vkCmdSetIndexRangeMALISX2 indexRangeHint = nullptr;
 	float maxSamplerAnisotropy = 0.f;
 	bool provokingVertexSupported = false;
 	u32 vendorID = 0;
