@@ -26,6 +26,7 @@
 #include "oslib/oslib.h"
 #include "oslib/directory.h"
 #include "rend/transform_matrix.h"
+#include "deadcast/device.h"
 
 VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 
@@ -33,21 +34,61 @@ VULKAN_HPP_DEFAULT_DISPATCH_LOADER_DYNAMIC_STORAGE
 #include <set>
 #include <algorithm>
 #include <cstring>
+#include <cerrno>
+#include <unistd.h>
 
 void ReInitOSD();
 
-// Deadcast: the Brick's GPU (PowerVR GE8300) through the device's Vulkan loader, its frames to the
-// screen through fb0 (panel.h): no window system, surface or swapchain.
+// Deadcast: the GPU's Vulkan driver, its frames to the screen through fb0 (panel.h): no window system, surface or
+// swapchain. The Brick's (PowerVR GE8300) through the device's Vulkan loader; the H700's (Mali-G31, whose system
+// driver is OpenGL ES only) is malisx2 in the pak's lib/ (shell/h700/build.sh), opened directly as a loader would.
+static PFN_vkGetInstanceProcAddr openVulkan()
+{
+	if (deadcast::device::brick())
+	{
+		static vk::detail::DynamicLoader dl;
+		PFN_vkGetInstanceProcAddr getInstanceProcAddr = dl.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
+		if (getInstanceProcAddr == nullptr)
+			ERROR_LOG(RENDERER, "Vulkan entry point vkGetInstanceProcAddr not found");
+		return getInstanceProcAddr;
+	}
+	char exe[512];
+	const ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+	if (len <= 0)
+	{
+		ERROR_LOG(RENDERER, "Vulkan: no path to deadcast: %s", strerror(errno));
+		return nullptr;
+	}
+	exe[len] = '\0';
+	std::string path(exe);
+	path = path.substr(0, path.rfind('/')) + "/lib/libvulkan_malisx2.so";
+	static vk::detail::DynamicLoader dl(path);
+	using Negotiate = VkResult (VKAPI_PTR *)(uint32_t *);
+	Negotiate negotiate = dl.getProcAddress<Negotiate>("vk_icdNegotiateLoaderICDInterfaceVersion");
+	PFN_vkGetInstanceProcAddr getInstanceProcAddr = dl.getProcAddress<PFN_vkGetInstanceProcAddr>("vk_icdGetInstanceProcAddr");
+	if (negotiate == nullptr || getInstanceProcAddr == nullptr)
+	{
+		ERROR_LOG(RENDERER, "Vulkan: %s is not a Vulkan driver", path.c_str());
+		return nullptr;
+	}
+	// the loader-driver interface's version 5, as the Khronos loader asks
+	uint32_t version = 5;
+	if (negotiate(&version) != VK_SUCCESS)
+	{
+		ERROR_LOG(RENDERER, "Vulkan: %s refused the loader interface", path.c_str());
+		return nullptr;
+	}
+	NOTICE_LOG(RENDERER, "Vulkan: %s, loader interface %u", path.c_str(), version);
+	return getInstanceProcAddr;
+}
+
 bool VulkanContext::InitInstance()
 {
 	try
 	{
-		static vk::detail::DynamicLoader dl;
-		PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = dl.getProcAddress<PFN_vkGetInstanceProcAddr>("vkGetInstanceProcAddr");
-		if (vkGetInstanceProcAddr == nullptr) {
-			ERROR_LOG(RENDERER, "Vulkan entry point vkGetInstanceProcAddr not found");
+		PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = openVulkan();
+		if (vkGetInstanceProcAddr == nullptr)
 			return false;
-		}
 		VULKAN_HPP_DEFAULT_DISPATCHER.init(vkGetInstanceProcAddr);
 
 		vk::ApplicationInfo applicationInfo("Deadcast", 1, "Deadcast", 1, VK_API_VERSION_1_1);
@@ -259,7 +300,7 @@ void VulkanContext::CreateSwapChain()
 		SetWindowSize(extent.width, extent.height);
 		resized = false;
 
-		for (u32 i = 0; i < Panel::Pages; i++)
+		for (u32 i = 0; i < Panel::pages(); i++)
 		{
 			commandPools.push_back(device->createCommandPoolUnique(vk::CommandPoolCreateInfo(vk::CommandPoolCreateFlagBits::eTransient, graphicsQueueIndex)));
 			commandBuffers.push_back(std::move(device->allocateCommandBuffersUnique(vk::CommandBufferAllocateInfo(*commandPools.back(), vk::CommandBufferLevel::ePrimary, 1)).front()));
@@ -283,15 +324,15 @@ void VulkanContext::CreateSwapChain()
 	    renderPass = device->createRenderPassUnique(vk::RenderPassCreateInfo(vk::RenderPassCreateFlags(),
 	    		attachmentDescription, subpass, dependency));
 
-	    for (u32 i = 0; i < Panel::Pages; i++)
+	    for (u32 i = 0; i < Panel::pages(); i++)
 	    {
 	    	vk::ImageView view = panel.view(i);
 	    	framebuffers.push_back(device->createFramebufferUnique(vk::FramebufferCreateInfo(vk::FramebufferCreateFlags(), *renderPass,
 	    			view, width, height, 1)));
 	    	drawFences.push_back(device->createFenceUnique(vk::FenceCreateInfo(vk::FenceCreateFlagBits::eSignaled)));
 	    }
-	    inFlightObjects.resize(Panel::Pages);
-	    pageTimer.init(physicalDevice, *device, graphicsQueueIndex, Panel::Pages, 1);
+	    inFlightObjects.resize(Panel::pages());
+	    pageTimer.init(physicalDevice, *device, graphicsQueueIndex, Panel::pages(), 1);
 	    quadPipeline->Init(shaderManager.get(), *renderPass, 0);
 	    quadPipelineWithAlpha->Init(shaderManager.get(), *renderPass, 0);
 	    quadDrawer->Init(quadPipeline.get());
@@ -302,7 +343,7 @@ void VulkanContext::CreateSwapChain()
 	    currentImage = GetSwapChainSize() - 1;
 	    ReInitOSD();
 
-	    INFO_LOG(RENDERER, "Vulkan frames: %d x %d, %d pages", width, height, Panel::Pages);
+	    INFO_LOG(RENDERER, "Vulkan frames: %d x %d, %d pages", width, height, Panel::pages());
 	}
 	catch (const vk::SystemError& err)
 	{

@@ -119,7 +119,7 @@ public:
 	vk::DescriptorPool GetDescriptorPool() const { return *descriptorPool; }
 	vk::Extent2D GetViewPort() const { return { (u32)settings.display.width, (u32)settings.display.height }; }
 	// Deadcast: the frames in flight: one for each of the panel's pages (panel.h)
-	u32 GetSwapChainSize() const { return Panel::Pages; }
+	u32 GetSwapChainSize() const { return Panel::pages(); }
 	int GetCurrentImageIndex() const { return currentImage; }
 	void WaitIdle() const;
 	bool IsRendering() const { return rendering; }

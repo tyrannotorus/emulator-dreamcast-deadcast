@@ -1,0 +1,59 @@
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -164,8 +164,9 @@
+ # through each arch's device dispatch table or mali_arch_dispatch.
+ # The display's scanout buffers come from GBM on the DRM node
+ # (mali_wsi_linux.c); libdrm comes with the WSI.
+-dep_gbm = with_platform_android ? dependency('', required : false) \
+-                                 : dependency('gbm')
++# Deadcast (NextUI's H700 handhelds, shell/h700/build.sh): no GBM or libdrm on the system and nothing presented
++# through Vulkan: the window system is mali_wsi_headless.c, in place of mali_wsi_linux.c and mali_wsi_fbdev.c.
++dep_gbm = dependency('', required : false)
+ 
+ malisx2_vk = static_library(
+   'mali_vk',
+@@ -186,7 +187,7 @@
+   files('vk/mali_sync_file.c', 'vk/mali_wsi.c'),
+   # VK_EXT_host_image_copy.
+   files('vk/mali_host_copy.c'),
+-  with_platform_android ? files('vk/mali_android.c') : files('vk/mali_wsi_linux.c', 'vk/mali_wsi_fbdev.c'),
++  with_platform_android ? files('vk/mali_android.c') : files('vk/mali_wsi_headless.c'),
+   # The measurement layer's configuration, output and CPU profile
+   # (MALISX2_MEASURE); the recording side is per back half.
+   files('measurement/config.c', 'measurement/cpuprof.c'),
+--- a/mesa-glue/src/vulkan/meson.build
++++ b/mesa-glue/src/vulkan/meson.build
+@@ -13,11 +13,9 @@
+ with_vulkan_beta = false
+ vulkan_gen_beta_arg = with_vulkan_beta ? ['--beta'] : []
+ 
++# Deadcast (NextUI's H700 handhelds): no display platform, there is no DRM to present through (see
++# src/meson.build).
+ _wsi_defines = []
+-if not with_platform_android
+-  # VK_KHR_display is built for Linux (see wsi/meson.build).
+-  _wsi_defines += '-DVK_USE_PLATFORM_DISPLAY_KHR'
+-endif
+ idep_vulkan_wsi_defines = declare_dependency(compile_args : _wsi_defines)
+ vulkan_wsi_deps = [idep_vulkan_wsi_defines]
+ 
+--- a/mesa-glue/src/vulkan/wsi/meson.build
++++ b/mesa-glue/src/vulkan/wsi/meson.build
+@@ -47,7 +47,7 @@
+     idep_mesautil,
+     idep_blake3,
+   ],
+-  c_args : [mesa_c_args, '-DHAVE_LIBDRM'],
++  c_args : [mesa_c_args] + (dep_libdrm.found() ? ['-DHAVE_LIBDRM'] : []),
+   gnu_symbol_visibility : 'hidden',
+   build_by_default : false,
+ )
+@@ -59,7 +59,7 @@
+   # headers next to the sources, which are outside this project's source
+   # tree (an -I because include_directories() will not leave it).
+   include_directories : include_directories('.'),
+-  compile_args : ['-I' + (mesa_src / 'vulkan' / 'wsi'), '-DHAVE_LIBDRM'],
++  compile_args : ['-I' + (mesa_src / 'vulkan' / 'wsi')] + (dep_libdrm.found() ? ['-DHAVE_LIBDRM'] : []),
+ )
+ 
+ # As in Mesa: users link the WSI with --whole-archive, so its weak

@@ -1,6 +1,7 @@
-# Deadcast, for the TrimUI Brick (NextUI tg5040, aarch64) only: built by
-# shell/brick/build.sh with the cross toolchain (shell/brick/tg5040.cmake). Vulkan renders
-# (core/rend/vulkan), SDL2 (the device's) reads the pad and plays the audio, the ARM64 dynarec runs
+# Deadcast, for NextUI's aarch64 handhelds: the TrimUI Brick (tg5040) and the Anbernic H700 ones (h700),
+# one binary for both (core/deadcast/device.h). Built by shell/brick/build.sh with the cross toolchain
+# (ui/toolchain/tg5040.cmake). Vulkan renders (core/rend/vulkan; on the H700 through malisx2,
+# shell/h700/build.sh), SDL2 (the device's) reads the pad and plays the audio, the ARM64 dynarec runs
 # the SH4.
 cmake_minimum_required(VERSION 3.22.1)
 
@@ -21,7 +22,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(NOT CMAKE_SYSTEM_PROCESSOR STREQUAL "aarch64")
-	message(FATAL_ERROR "Deadcast builds for the Brick (aarch64) only: shell/brick/build.sh")
+	message(FATAL_ERROR "Deadcast builds for aarch64 only: shell/brick/build.sh")
 endif()
 
 option(ENABLE_LOG "Enable full logging" OFF)
@@ -67,7 +68,7 @@ target_link_libraries(${PROJECT_NAME} PRIVATE xxHash::xxhash)
 add_subdirectory(core/deps/glm)
 target_link_libraries(${PROJECT_NAME} PRIVATE glm::glm)
 
-# The sysroot's: ALSA, SDL2 (shell/brick/cmake), zlib; the device's curl (shell/brick/devlibs.sh)
+# The sysroot's: ALSA, SDL2 (shell/brick/cmake), zlib
 find_package(ALSA REQUIRED)
 target_compile_definitions(${PROJECT_NAME} PRIVATE USE_ALSA)
 target_include_directories(${PROJECT_NAME} PRIVATE ${ALSA_INCLUDE_DIRS})
@@ -78,7 +79,13 @@ target_link_libraries(${PROJECT_NAME} PRIVATE SDL2::SDL2)
 target_compile_definitions(${PROJECT_NAME} PRIVATE USE_SDL USE_SDL_AUDIO)
 add_subdirectory(core/sdl)
 
-find_package(CURL REQUIRED)
+# curl: its headers only; the library is opened at run time (core/deadcast/curl.cpp), being on the Brick
+# but not on the H700 handhelds. CURL::libcurl stands for the headers in DeadUI's build too.
+if(NOT CURL_INCLUDE_DIR)
+	message(FATAL_ERROR "CURL_INCLUDE_DIR: the folder with curl/curl.h")
+endif()
+add_library(CURL::libcurl INTERFACE IMPORTED)
+set_target_properties(CURL::libcurl PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${CURL_INCLUDE_DIR}")
 target_link_libraries(${PROJECT_NAME} PRIVATE CURL::libcurl)
 
 find_package(ZLIB REQUIRED)
@@ -250,8 +257,8 @@ if(ENABLE_GDB_SERVER)
 	target_compile_definitions(${PROJECT_NAME} PRIVATE GDB_SERVER)
 endif()
 
-# Vulkan: the Brick's loader is opened at run time; the headers are the host's (vulkan-headers,
-# copied by shell/brick/build.sh: the sysroot's are too old), no window system
+# Vulkan: opened at run time (the Brick's loader, the H700's malisx2 driver: vulkan_context.cpp); the headers are
+# the host's (vulkan-headers, copied by shell/brick/build.sh: the sysroot's are too old), no window system
 target_compile_definitions(${PROJECT_NAME} PUBLIC VK_NO_PROTOTYPES)
 if(NOT DEADCAST_VULKAN_INCLUDE)
 	message(FATAL_ERROR "DEADCAST_VULKAN_INCLUDE: the folder with the Vulkan headers (vulkan/vulkan.hpp)")

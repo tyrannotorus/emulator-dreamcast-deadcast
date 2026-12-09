@@ -98,18 +98,21 @@ public:
 		return add(p, size, storageAlignment);
 	}
 
-	vk::DeviceSize add(const void *p, size_t size, u32 alignment = 4)
+	// Deadcast: now, a chunk uploadDeferred copies before it returns, whatever its size
+	vk::DeviceSize add(const void *p, size_t size, u32 alignment = 4, bool now = false)
 	{
 		u32 padding = align(offset, std::max(4u, alignment));
 		if (padding != 0)
 		{
 			chunks.push_back(nullptr);
 			chunkSizes.push_back(padding);
+			chunksNow.push_back(false);
 			offset += padding;
 		}
 		vk::DeviceSize start = offset;
 		chunks.push_back(p);
 		chunkSizes.push_back(size);
+		chunksNow.push_back(now);
 		offset += size;
 
 		return start;
@@ -140,7 +143,7 @@ public:
 		{
 			if (chunks[i] != nullptr)
 			{
-				if (chunkSizes[i] >= 16384)
+				if (chunkSizes[i] >= 16384 && !chunksNow[i])
 					large.push_back({ dst, chunks[i], chunkSizes[i] });
 				else
 					memcpy(dst, chunks[i], chunkSizes[i]);
@@ -167,6 +170,7 @@ public:
 private:
 	std::vector<const void *> chunks;
 	std::vector<u32> chunkSizes;
+	std::vector<bool> chunksNow;
 	vk::DeviceSize offset = 0;
 	vk::DeviceSize uniformAlignment;
 	vk::DeviceSize storageAlignment;

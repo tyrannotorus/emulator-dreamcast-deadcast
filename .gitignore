@@ -23,6 +23,7 @@ CMakeUserPresets.json
 
 # TrimUI Brick build outputs (toolchain, device libs, builds, pak)
 build-brick/
+build-h700/
 
 # Local tooling and notes
 /local/

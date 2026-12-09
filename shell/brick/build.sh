@@ -1,9 +1,10 @@
 #!/bin/sh
-# Cross-build Deadcast (Flycast) for NextUI's tg5040 handhelds (TrimUI Brick, aarch64) into build-brick/deadcast.
-# Needs:
-#  - the toolchain (ui/toolchain/toolchain.sh), in TG5040_ROOT or build-brick/toolchain
-#  - the device's libcurl.so.4 (ui/toolchain/devlibs.sh SERIAL), in TG5040_DEVLIBS or build-brick/devlibs
-#  - the host's curl headers (curl); the sysroot has none
+# Cross-build Deadcast (Flycast) for NextUI's aarch64 handhelds (tg5040: the TrimUI Brick; h700: the Anbernic H700
+# ones; one binary for both) into build-brick/deadcast. Needs:
+#  - the toolchain (ui/toolchain/toolchain.sh), in TG5040_ROOT or build-brick/toolchain: its glibc 2.28 runs on
+#    both (the H700's is 2.35)
+#  - the host's curl headers (curl); the sysroot has none. libcurl itself is opened at run time
+#    (core/deadcast/curl.cpp)
 #  - the host's Vulkan headers (vulkan-headers; the sysroot's are too old) and glslangValidator
 #    (glslang), which compiles the shaders to SPIR-V
 #  - the submodules ui, asio, freetype, libchdr and tinygettext
@@ -14,8 +15,6 @@ cd "$(dirname "$0")/../.."
 B=build-brick/deadcast
 TC=${TG5040_ROOT:-$PWD/build-brick/toolchain}
 [ -d "$TC/aarch64-nextui-linux-gnu/libc" ] || { echo "brick: no toolchain (ui/toolchain/toolchain.sh)"; exit 2; }
-CURLLIB=${TG5040_DEVLIBS:-$PWD/build-brick/devlibs}/libcurl.so.4
-[ -f "$CURLLIB" ] || { echo "brick: no $CURLLIB (ui/toolchain/devlibs.sh SERIAL)"; exit 2; }
 for dep in asio freetype libchdr tinygettext; do
     [ -n "$(ls -A "core/deps/$dep" 2>/dev/null)" ] || { echo "brick: core/deps/$dep is empty (git submodule update --init core/deps/$dep)"; exit 2; }
 done
@@ -57,7 +56,6 @@ cmake -S . -B "$B" -G Ninja \
     -DUSE_OPENMP=OFF \
     -DUSE_DREAMLINK=OFF \
     -DUSE_ICE=OFF \
-    -DCURL_INCLUDE_DIR="$PWD/build-brick/include" \
-    -DCURL_LIBRARY="$CURLLIB" > "$B.configure.log"
+    -DCURL_INCLUDE_DIR="$PWD/build-brick/include" > "$B.configure.log"
 ninja -C "$B" "$@" deadcast
 echo "brick: built $B/deadcast"

@@ -28,7 +28,7 @@
 bool BaseVulkanRenderer::BaseInit(vk::RenderPass renderPass, int subpass)
 {
 	// Deadcast: as many frames in flight as the panel has pages, shared by screen frames and renders to texture
-	texCommandPool.Init(Panel::Pages);
+	texCommandPool.Init(Panel::pages());
 	texCommandPool.measureGpu(0);
 	fbCommandPool.Init();
 	quadPipeline = std::make_unique<QuadPipeline>(false, false);
@@ -139,7 +139,7 @@ void BaseVulkanRenderer::Parse(TA_context* ctx)
 
 void BaseVulkanRenderer::ReInitOSD()
 {
-	texCommandPool.Init(Panel::Pages);
+	texCommandPool.Init(Panel::pages());
 	fbCommandPool.Init();
 }
 

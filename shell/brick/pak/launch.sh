@@ -1,6 +1,6 @@
 #!/bin/sh
-# Deadcast for NextUI on the TrimUI Brick (tg5040). NextUI passes the game picked in Roms: a disc
-# (.chd, .gdi, .cdi) or an .m3u naming one.
+# Deadcast for NextUI on the TrimUI Brick (tg5040) and the Anbernic H700 handhelds (h700). NextUI passes the
+# game picked in Roms: a disc (.chd, .gdi, .cdi) or an .m3u naming one.
 PAK_DIR="$(cd "$(dirname "$0")" && pwd)"
 PAK_NAME="$(basename "$PAK_DIR")"
 PAK_NAME="${PAK_NAME%.*}"
@@ -36,12 +36,19 @@ export HOME="$DEADCAST_HOME"
 mkdir -p "$DEADCAST_HOME/mappings" "$PAK_DIR/bios"
 export DEADCAST_BIOS_PATH="$PAK_DIR/bios:$BIOS_PATH/DC"
 
-# The default settings and controls, on the first run. The Brick's controls appear as an Xbox 360
-# pad, and Flycast names a mapping after the pad.
+# The default settings and controls, on the first run. Flycast names a mapping after the pad: the Brick's
+# controls appear as an Xbox 360 pad, the H700's as ANBERNIC-keys.
 if [ ! -f "$DEADCAST_HOME/emu.cfg" ]; then
 	cp "$PAK_DIR/config/emu.cfg" "$DEADCAST_HOME/emu.cfg"
 fi
-MAPPING="SDL_Xbox 360 Controller.cfg"
+case "$PLATFORM" in
+tg5040) MAPPING="SDL_Xbox 360 Controller.cfg" ;;
+h700) MAPPING="SDL_ANBERNIC-keys.cfg" ;;
+*)
+	echo "Deadcast: not for PLATFORM=$PLATFORM"
+	exit 1
+	;;
+esac
 if [ ! -f "$DEADCAST_HOME/mappings/$MAPPING" ]; then
 	cp "$PAK_DIR/config/$MAPPING" "$DEADCAST_HOME/mappings/$MAPPING"
 fi
@@ -63,6 +70,8 @@ CONSOLE_LEVEL="$(cut -f1 /proc/sys/kernel/printk)"
 echo 1 >/proc/sys/kernel/printk || echo "Deadcast: the kernel's console is still on: frames can stall on its messages"
 # NextUI starts paks at its performance clock; run at its Auto, as its own emulators do
 sh "$SYSTEM_PATH/bin/governor.sh" auto
+# the H700: NextUI's display mode, to put back should deadcast be killed before restoring it
+[ "$PLATFORM" = h700 ] && FB_GEOMETRY="$(fbset | sed -n 's/^[[:space:]]*geometry //p')"
 
 echo "Deadcast: $DISC"
 # exit 86: the game's other core chosen in Options (Emulator or its recomp module): started again,
@@ -74,8 +83,12 @@ for run in 1 2 3 4 5; do
 	[ "$code" = 86 ] || break
 done
 # NextUI's display mode again, should deadcast have been killed before restoring it
+if [ "$PLATFORM" = h700 ]; then
+	[ -n "$FB_GEOMETRY" ] && fbset -g $FB_GEOMETRY
+	exit 0
+fi
 command -v fbset > /dev/null && fbset -g 1024 768 1024 16384 32
-# and the USB ports as they were, should it have been killed with its USB link up (core/deadcast/link.cpp):
+# the Brick: the USB ports as they were, should it have been killed with its USB link up (core/deadcast/link.cpp):
 # ADB alone on the bottom port, and the port a device again if deadcast made it a host
 G=/sys/kernel/config/usb_gadget/g1
 if [ -e "$G/configs/c.1/ffs.deadcast" ]; then

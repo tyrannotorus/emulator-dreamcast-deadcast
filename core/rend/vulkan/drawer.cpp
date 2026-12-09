@@ -19,6 +19,7 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
 */
 #include "drawer.h"
+#include "deadcast/device.h"
 #include "hw/pvr/spg.h"
 #include "hw/pvr/pvr_mem.h"
 #include "rend/sorter.h"
@@ -352,8 +353,11 @@ void Drawer::UploadMainBuffer(const VertexShaderUniforms& vertexUniforms, const 
 	// Naomi 2's normals
 	if (!rendContext->normals.empty())
 		offsets.normalOffset = packer.add(rendContext->normals.data(), rendContext->normals.size() * sizeof(VertexNormal));
-	// Index
-	offsets.indexOffset = packer.add(rendContext->idx.data(), rendContext->idx.size() * sizeof(decltype(*rendContext->idx.data())));
+	// Index. Deadcast: the H700's Vulkan driver (malisx2) reads each indexed draw's indices as the draw is recorded,
+	// to size its vertex range and varying buffers: there they are in the buffer before the draws are recorded, not
+	// copied on the upload worker meanwhile (a half-copied list read as a vertex range of gigabytes: out of memory)
+	offsets.indexOffset = packer.add(rendContext->idx.data(), rendContext->idx.size() * sizeof(decltype(*rendContext->idx.data())),
+			4, deadcast::device::h700());
 	// Uniform buffers
 	offsets.vertexUniformOffset = packer.addUniform(&vertexUniforms, sizeof(vertexUniforms));
 	offsets.fragmentUniformOffset = packer.addUniform(&fragmentUniforms, sizeof(fragmentUniforms));

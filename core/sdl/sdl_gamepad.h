@@ -24,7 +24,7 @@ class SDLGamepad : public GamepadDevice
 public:
 	SDLGamepad(int maple_port, int joystick_idx, SDL_Joystick *sdl_joystick);
 	void set_maple_port(int port) override;
-	bool isMenuButton(u32 code) const override { return code == 8; }	// the Brick's MENU (NextUI's JOY_MENU)
+	bool isMenuButton(u32 code) const override { return code == 8; }	// MENU (NextUI's JOY_MENU: 8 on the Brick and the H700)
 
 	void rumble(float power, float inclination, u32 duration_ms) override;
 	void update_rumble() override;

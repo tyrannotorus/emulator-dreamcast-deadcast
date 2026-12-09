@@ -1,8 +1,9 @@
-// Deadcast: the Brick's screen. VK_KHR_display tears here, so Vulkan renders straight into /dev/fb0:
-// its memory is imported as a dma-buf (Allwinner's FBIOGET_DMABUF) and its pages from FirstPage on are
-// linear BGRA8 render targets. A thread pans to each frame once its fence signals (FBIOPAN_DISPLAY
-// waits for the vblank). Frames are 640 x 480, with fb0 set to that mode and the display engine
-// scaling it to the panel, which cuts memory traffic. NextUI's mode and page are restored at the end.
+// Deadcast: the screen of the Brick and of the H700 handhelds. VK_KHR_display tears on the Brick and the H700 has
+// no DRM at all, so Vulkan renders straight into /dev/fb0: its memory is imported as a dma-buf (Allwinner's
+// FBIOGET_DMABUF, on both) and its pages from firstPage() on are linear BGRA8 render targets. A thread pans to
+// each frame once its fence signals (FBIOPAN_DISPLAY waits for the vblank). Frames are 640 x 480, with fb0 set
+// to that mode and the display engine scaling it to the panel, which cuts memory traffic. NextUI's mode and
+// page are restored at the end.
 #pragma once
 #include "vulkan.h"
 #include "wsi/context.h"
@@ -20,8 +21,9 @@
 class Panel
 {
 public:
-	// Deadcast: one on the screen, up to two waiting for their vblank (waitWritable), the rest being drawn
-	static constexpr u32 Pages = 5;
+	// Deadcast: one on the screen, up to two waiting for their vblank (waitWritable), the rest being drawn:
+	// 5 on the Brick, 4 on the H700 (whose fb0 holds six pages, NextUI's two among them)
+	static u32 pages();
 
 	~Panel() { term(); }
 	// false, with the reason in error, without fb0 or its import
@@ -62,6 +64,8 @@ private:
 	void frameMode(u32 page);
 	void pan(u32 page);
 	void restoreMode();
+	// fb0's size differs in NextUI's mode and Deadcast's (the Brick's): pictures need NextUI's
+	bool sizeDiffers() const { return mode.xres != var.xres || mode.yres != var.yres; }
 	void matchGameRate();
 	void restoreRate();
 

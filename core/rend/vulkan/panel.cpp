@@ -1,4 +1,5 @@
 #include "panel.h"
+#include "deadcast/device.h"
 #include "hw/pvr/spg.h"
 #include "log/Log.h"
 #include "oslib/oslib.h"
@@ -12,7 +13,12 @@
 
 namespace
 {
-constexpr u32 FirstPage = 16;		// in NextUI's mode: its pages before, ours from there
+// in NextUI's mode: its pages before, ours from there. The Brick's fb0 has room for NextUI's 16 and ours and two
+// for pictures after them; the H700's six pages at 640 x 480 are NextUI's two (pictures go there) and our four.
+u32 firstPage()
+{
+	return deadcast::device::brick() ? 16 : 2;
+}
 // Allwinner's dma-buf export of the framebuffer's memory
 struct FbDmabuf
 {
@@ -22,8 +28,14 @@ struct FbDmabuf
 constexpr unsigned long FBIOGET_DMABUF = _IOR('F', 0x21, FbDmabuf);
 }
 
+u32 Panel::pages()
+{
+	return deadcast::device::brick() ? 5 : 4;
+}
+
 bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::string& error)
 {
+	const u32 Pages = pages();
 	this->device = device;
 	fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
 	if (fd < 0)
@@ -64,6 +76,13 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 		mode.yres = 480;
 		mode.xres_virtual = 640;
 		mode.xoffset = mode.yoffset = 0;
+		if (deadcast::device::h700())
+		{
+			// NextUI's mode is already 640 x 480 here, two pages high: all of fb0's pages, showing NextUI's
+			// page until the first frame
+			mode.yres_virtual = fix.smem_len / fix.line_length;
+			mode.yoffset = var.yoffset;
+		}
 		if (ioctl(fd, FBIOPUT_VSCREENINFO, &mode) != 0 || ioctl(fd, FBIOGET_VSCREENINFO, &mode) != 0
 				|| ioctl(fd, FBIOGET_FSCREENINFO, &fix) != 0 || mode.xres != 640 || mode.yres != 480)
 		{
@@ -73,7 +92,7 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 			ioctl(fd, FBIOGET_FSCREENINFO, &fix);
 		}
 	}
-	firstRow = FirstPage * var.yres;
+	firstRow = firstPage() * var.yres;
 	lineLength = fix.line_length;
 	const u32 imageWidth = fix.line_length / 4;
 	const vk::DeviceSize pageBytes = (vk::DeviceSize)fix.line_length * mode.yres;
@@ -125,11 +144,12 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 		views.push_back(device.createImageViewUnique(vk::ImageViewCreateInfo(vk::ImageViewCreateFlags(), *images.back(), vk::ImageViewType::e2D,
 				format(), vk::ComponentMapping(), vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1))));
 	}
-	matchGameRate();
+	if (deadcast::device::brick())
+		matchGameRate();
 	NOTICE_LOG(RENDERER, "Panel: %d x %d on %d x %d, %.2f Hz, fb0 rows %d to %d", mode.xres, mode.yres, var.xres, var.yres, refresh,
 			firstRow, firstRow + mode.yres * Pages - 1);
 	// NextUI's mode and picture until something is shown (the start page, then the first frame)
-	if (mode.xres != var.xres || mode.yres != var.yres)
+	if (sizeDiffers())
 	{
 		fb_var_screeninfo v = var;
 		ioctl(fd, FBIOPUT_VSCREENINFO, &v);
@@ -372,11 +392,16 @@ bool Panel::beginPictures(int& width, int& height)
 	if (fd < 0 || nativeLine < var.xres * 4)
 		return false;
 	drain();
-	// past our pages, and past the one NextUI showed last (shown again at the end)
-	const u64 ours = (u64)lineLength * (firstRow + Pages * mode.yres);
-	u32 row = (u32)((ours + nativeLine - 1) / nativeLine);
-	if (row < var.yoffset + var.yres && row + 2 * var.yres > var.yoffset)
-		row = var.yoffset + var.yres;
+	// the Brick: past our pages, and past the one NextUI showed last (shown again at the end). The H700: NextUI's
+	// two, the only ones left
+	u32 row = 0;
+	if (deadcast::device::brick())
+	{
+		const u64 ours = (u64)lineLength * (firstRow + pages() * mode.yres);
+		row = (u32)((ours + nativeLine - 1) / nativeLine);
+		if (row < var.yoffset + var.yres && row + 2 * var.yres > var.yoffset)
+			row = var.yoffset + var.yres;
+	}
 	if (row + 2 * var.yres > var.yres_virtual)
 	{
 		WARN_LOG(RENDERER, "Panel: no room in fb0 for pictures");
@@ -423,7 +448,7 @@ void Panel::showPicture(const u32 *bgra)
 	v.xoffset = 0;
 	v.yoffset = row;
 	// the first: NextUI's mode, already at this page
-	if (!pictureMode && (mode.xres != var.xres || mode.yres != var.yres) && ioctl(fd, FBIOPUT_VSCREENINFO, &v) != 0)
+	if (!pictureMode && sizeDiffers() && ioctl(fd, FBIOPUT_VSCREENINFO, &v) != 0)
 		WARN_LOG(RENDERER, "Panel: fb0 not in its own mode for pictures: %s", strerror(errno));
 	pictureMode = true;
 	v = var;
@@ -478,14 +503,14 @@ void Panel::frameMode(u32 page)
 	v.xoffset = 0;
 	v.yoffset = firstRow + page * mode.yres;
 	fb_fix_screeninfo fix{};
-	if ((mode.xres != var.xres || mode.yres != var.yres)
+	if (sizeDiffers()
 			&& (ioctl(fd, FBIOPUT_VSCREENINFO, &v) != 0 || ioctl(fd, FBIOGET_FSCREENINFO, &fix) != 0 || fix.line_length != lineLength))
 		WARN_LOG(RENDERER, "Panel: fb0 not in Deadcast's mode again");
 }
 
 void Panel::restoreMode()
 {
-	if (mode.xres != var.xres || mode.yres != var.yres)
+	if (sizeDiffers() || mode.yres_virtual != var.yres_virtual)
 	{
 		fb_var_screeninfo v = var;
 		ioctl(fd, FBIOPUT_VSCREENINFO, &v);

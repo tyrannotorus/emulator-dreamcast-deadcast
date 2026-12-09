@@ -1,4 +1,5 @@
 #include "menu.h"
+#include "device.h"
 #include "link.h"
 #include "netplay.h"
 #include "rows.h"
@@ -47,11 +48,11 @@ using ui::S;
 
 constexpr int SlotCount = 10;		// Deadcast's save state slots
 
-// the Brick's buttons as SDL numbers them (trimui_inputd's pad), and its d-pad (Deadcast's hat codes)
-enum : u32 { PadB = 0, PadA = 1, PadY = 2, PadX = 3, PadL1 = 4, PadR1 = 5, PadSelect = 6, PadStart = 7, PadMenu = 8,
-	PadFn1 = 9, PadFn2 = 10, PadMinus = 13, PadPlus = 14, PadUp = 256, PadDown, PadLeft, PadRight };
-// and its triggers, as axes
-enum : u32 { AxisL2 = 2, AxisR2 = 5 };
+// the handheld's buttons as SDL numbers them, and its d-pad (Deadcast's hat codes): deadcast/device.h
+using deadcast::device::PadUp;
+using deadcast::device::PadDown;
+using deadcast::device::PadLeft;
+using deadcast::device::PadRight;
 
 // the pages on the screen: the graphics context's pictures (Vulkan's panel on fb0)
 class PanelDisplay : public ui::Display
@@ -145,7 +146,7 @@ const std::vector<Control> Unlisted {
 	{ EMU_BTN_FFORWARD, "Fast Forward" },
 };
 
-// the Brick's pad (not SDL's keyboard)
+// the handheld's pad (not SDL's keyboard)
 std::shared_ptr<GamepadDevice> pad()
 {
 	return GamepadDevice::GetGamepad<SDLGamepad>();
@@ -153,34 +154,39 @@ std::shared_ptr<GamepadDevice> pad()
 
 std::string inputName(const InputMapping::InputDef& input)
 {
+	const deadcast::device::Pad& pad = deadcast::device::pad();
 	if (input.is_axis())
 	{
-		if (input.code == AxisL2 && input.type == InputMapping::InputDef::InputType::AXIS_POS)
+		// the Brick's triggers
+		if (pad.triggerAxes && input.code == pad.l2 && input.type == InputMapping::InputDef::InputType::AXIS_POS)
 			return "L2";
-		if (input.code == AxisR2 && input.type == InputMapping::InputDef::InputType::AXIS_POS)
+		if (pad.triggerAxes && input.code == pad.r2 && input.type == InputMapping::InputDef::InputType::AXIS_POS)
 			return "R2";
 		return "AXIS " + std::to_string(input.code) + input.get_suffix();
 	}
-	switch (input.code)
+	const u32 code = input.code;
+	if (code == pad.a) return "A";
+	if (code == pad.b) return "B";
+	if (code == pad.x) return "X";
+	if (code == pad.y) return "Y";
+	if (code == pad.l1) return "L1";
+	if (code == pad.r1) return "R1";
+	if (!pad.triggerAxes && code == pad.l2) return "L2";
+	if (!pad.triggerAxes && code == pad.r2) return "R2";
+	if (code == pad.l3) return pad.l3Name;
+	if (code == pad.r3) return pad.r3Name;
+	if (code == pad.select) return "SELECT";
+	if (code == pad.start) return "START";
+	if (code == pad.menu) return "MENU";
+	if (code == pad.minus) return "MINUS";
+	if (code == pad.plus) return "PLUS";
+	switch (code)
 	{
-	case PadB: return "B";
-	case PadA: return "A";
-	case PadY: return "Y";
-	case PadX: return "X";
-	case PadL1: return "L1";
-	case PadR1: return "R1";
-	case PadSelect: return "SELECT";
-	case PadStart: return "START";
-	case PadMenu: return "MENU";
-	case PadFn1: return "FN1";
-	case PadFn2: return "FN2";
-	case PadMinus: return "MINUS";
-	case PadPlus: return "PLUS";
 	case PadUp: return "UP";
 	case PadDown: return "DOWN";
 	case PadLeft: return "LEFT";
 	case PadRight: return "RIGHT";
-	default: return "BUTTON " + std::to_string(input.code);
+	default: return "BUTTON " + std::to_string(code);
 	}
 }
 
@@ -470,11 +476,17 @@ void openLink(link::Via via)
 	link::start(via);
 }
 
-// two players on two Bricks: how the Bricks connect
+// two players on two Bricks: how the Bricks connect. The link drives the Brick's own USB ports and pins
+// (deadcast/link.cpp): never started on another handheld.
 Screen localMultiplayerScreen()
 {
 	Screen screen;
 	screen.title = "Local Multiplayer";
+	if (!deadcast::device::brick())
+	{
+		screen.desc = "Brick only for now.";
+		return screen;
+	}
 	screen.items.push_back(entry("USB Link", "Play with another Brick over a USB cable. In testing.", [] { openLink(link::Via::Usb); }));
 	screen.items.push_back(entry("Bluetooth", "Play with another Brick nearby, no cable. In testing.", [] { openLink(link::Via::Bluetooth); }));
 	return screen;
@@ -787,16 +799,17 @@ bool openWith(Screen first)
 
 ui::Button menuButton(u32 code)
 {
+	const deadcast::device::Pad& pad = deadcast::device::pad();
+	if (code == pad.a) return ui::Button::A;
+	if (code == pad.b) return ui::Button::B;
+	if (code == pad.x) return ui::Button::X;
+	if (code == pad.menu) return ui::Button::Menu;
 	switch (code)
 	{
 	case PadUp: return ui::Button::Up;
 	case PadDown: return ui::Button::Down;
 	case PadLeft: return ui::Button::Left;
 	case PadRight: return ui::Button::Right;
-	case PadA: return ui::Button::A;
-	case PadB: return ui::Button::B;
-	case PadX: return ui::Button::X;
-	case PadMenu: return ui::Button::Menu;
 	default: return ui::Button::None;
 	}
 }
