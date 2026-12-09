@@ -22,7 +22,8 @@ class Panel
 {
 public:
 	// Deadcast: one on the screen, up to two waiting for their vblank (waitWritable), the rest being drawn:
-	// 5 on the Brick, 4 on the H700 (whose fb0 holds six pages, NextUI's two among them)
+	// 5 on the Brick; on an H700 4 where fb0 holds six pages (NextUI's two left for the pictures), else as many as
+	// it holds, 3 at least, the pictures then borrowing two of them. Known once init has run.
 	static u32 pages();
 
 	~Panel() { term(); }
@@ -94,8 +95,13 @@ private:
 	u32 lineLength = 0;				// fb0's, in bytes
 	std::atomic<int> shownPage { -1 };	// the page panned to last
 	u32 nativeLine = 0;				// fb0's line, in bytes, in NextUI's mode
-	u32 pictureRow = 0;				// the first picture page's, in NextUI's mode
+	u32 pictureRows[2] = {};		// the two picture pages', in NextUI's mode (in Deadcast's when borrowed)
 	u32 picturePage = 0;			// the one written next
+	// an H700 whose fb0 holds too few pages for both: the pictures in two frame pages, not the one on the screen,
+	// drawn in Deadcast's mode
+	bool borrow = false;
+	bool pictureNeedsMode = false;	// borrowed: fb0 still in NextUI's mode, Deadcast's with the first picture
+	static u32 framePages;
 	bool pictures = false;			// between beginPictures and endPictures
 	bool pictureMode = false;		// fb0 in NextUI's mode for them
 	std::atomic<bool> modeAtFrame { false };	// back to Deadcast's mode with the next frame shown

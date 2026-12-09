@@ -4,9 +4,11 @@
 #include "log/Log.h"
 #include "oslib/oslib.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -30,14 +32,16 @@ struct FbDmabuf
 constexpr unsigned long FBIOGET_DMABUF = _IOR('F', 0x21, FbDmabuf);
 }
 
+u32 Panel::framePages = 0;
+
 u32 Panel::pages()
 {
-	return deadcast::device::brick() ? 5 : 4;
+	return framePages != 0 ? framePages : deadcast::device::brick() ? 5 : 4;
 }
 
 bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::string& error)
 {
-	const u32 Pages = pages();
+	u32 Pages = deadcast::device::brick() ? 5 : 4;	// an H700's worked out from fb0 below
 	this->device = device;
 	fd = open("/dev/fb0", O_RDWR | O_CLOEXEC);
 	if (fd < 0)
@@ -96,12 +100,41 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 	}
 	firstRow = firstPage() * var.yres;
 	lineLength = fix.line_length;
+	borrow = false;
+	const u32 held = fix.line_length != 0 && mode.yres != 0 ? (u32)(fix.smem_len / ((size_t)fix.line_length * mode.yres)) : 0;
+	if (deadcast::device::h700())
+	{
+		// the pages fb0 holds in Deadcast's mode (DEADUI_FB_PAGES, tests only: fewer): with room for both, NextUI's two
+		// for the pictures and four for the frames; else as many frames as it holds, the pictures borrowing two
+		u32 pages = held;
+		if (const char *test = getenv("DEADUI_FB_PAGES"); test != nullptr && atoi(test) > 0)
+			pages = std::min(pages, (u32)atoi(test));
+		NOTICE_LOG(RENDERER, "Panel: fb0 %u x %u (virtual %u x %u), %u bytes a line, %u bytes: %u pages of %u x %u%s", var.xres, var.yres,
+				var.xres_virtual, var.yres_virtual, fix.line_length, fix.smem_len, held, mode.xres, mode.yres,
+				pages != held ? ", fewer for this test" : "");
+		if (pages >= 6)
+		{
+			firstRow = 2 * mode.yres;
+			Pages = 4;
+		}
+		else
+		{
+			firstRow = 0;
+			Pages = std::min(pages, 4u);
+			borrow = true;
+		}
+	}
+	framePages = Pages;
 	const u32 imageWidth = fix.line_length / 4;
 	const vk::DeviceSize pageBytes = (vk::DeviceSize)fix.line_length * mode.yres;
 	const vk::DeviceSize size = (vk::DeviceSize)fix.line_length * (firstRow + mode.yres * Pages);
-	if (fix.line_length % 4 != 0 || imageWidth < mode.xres || size > fix.smem_len || mode.yres_virtual < firstRow + mode.yres * Pages)
+	if (fix.line_length % 4 != 0 || imageWidth < mode.xres || Pages < 3 || size > fix.smem_len
+			|| mode.yres_virtual < firstRow + mode.yres * Pages)
 	{
-		error = "fb0 has too few pages";
+		char text[160];
+		snprintf(text, sizeof(text), "fb0 has too few pages: %u of %u x %u (%u bytes, %u a line), 3 needed", held, mode.xres, mode.yres,
+				fix.smem_len, fix.line_length);
+		error = text;
 		restoreMode();
 		return false;
 	}
@@ -153,8 +186,8 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 	}
 	under.assign(Pages, Under());
 	matchGameRate();
-	NOTICE_LOG(RENDERER, "Panel: %d x %d on %d x %d, %.2f Hz, fb0 rows %d to %d", mode.xres, mode.yres, var.xres, var.yres, refresh,
-			firstRow, firstRow + mode.yres * Pages - 1);
+	NOTICE_LOG(RENDERER, "Panel: %d x %d on %d x %d, %.2f Hz, fb0 rows %d to %d, %u pages%s", mode.xres, mode.yres, var.xres, var.yres,
+			refresh, firstRow, firstRow + mode.yres * Pages - 1, Pages, borrow ? ", the pictures in two of them" : "");
 	// NextUI's mode and picture until something is shown (the start page, then the first frame)
 	if (sizeDiffers())
 	{
@@ -563,8 +596,25 @@ bool Panel::beginPictures(int& width, int& height)
 	if (fd < 0 || nativeLine < var.xres * 4)
 		return false;
 	drain();
-	// the Brick: past our pages, and past the one NextUI showed last (shown again at the end). The H700: NextUI's
-	// two, the only ones left
+	// the Brick: past our pages, and past the one NextUI showed last (shown again at the end). An H700: NextUI's
+	// two, else (borrow) two frame pages other than the one on the screen, from the last while there is none yet (the
+	// first frames go to the first)
+	if (borrow)
+	{
+		const int shown = shownPage;
+		u32 n = 0;
+		for (int p = (int)framePages - 1; p >= 0 && n < 2; p--)
+			if (p != shown)
+				pictureRows[n++] = firstRow + (u32)p * mode.yres;
+		picturePage = 0;
+		pictures = true;
+		pictureMode = false;
+		// fb0 still in NextUI's mode (no frame yet): Deadcast's with the first picture
+		pictureNeedsMode = modeAtFrame.exchange(false) && sizeDiffers();
+		width = mode.xres;
+		height = mode.yres;
+		return true;
+	}
 	u32 row = 0;
 	if (deadcast::device::brick())
 	{
@@ -578,7 +628,8 @@ bool Panel::beginPictures(int& width, int& height)
 		WARN_LOG(RENDERER, "Panel: no room in fb0 for pictures");
 		return false;
 	}
-	pictureRow = row;
+	pictureRows[0] = row;
+	pictureRows[1] = row + var.yres;
 	picturePage = 0;
 	pictures = true;
 	// still in NextUI's mode if no frame came after the last ones
@@ -592,32 +643,48 @@ void Panel::showPicture(const u32 *bgra)
 {
 	if (!pictures)
 		return;
-	const u32 row = pictureRow + picturePage * var.yres;
-	const size_t rowBytes = (size_t)var.xres * 4;
+	// in NextUI's mode, or Deadcast's in borrowed frame pages
+	const fb_var_screeninfo& in = borrow ? mode : var;
+	const u32 line = borrow ? lineLength : nativeLine;
+	const u32 row = pictureRows[picturePage];
+	const size_t rowBytes = (size_t)in.xres * 4;
 	if (mapped != nullptr)
 	{
-		for (u32 y = 0; y < var.yres; y++)
-			memcpy(mapped + (size_t)nativeLine * (row + y), bgra + (size_t)y * var.xres, rowBytes);
+		for (u32 y = 0; y < in.yres; y++)
+			memcpy(mapped + (size_t)line * (row + y), bgra + (size_t)y * in.xres, rowBytes);
 		// all of it in memory before the display is pointed at it
 		__asm__ volatile("dsb st" ::: "memory");
 	}
-	else if (rowBytes == nativeLine)
+	else if (rowBytes == line)
 	{
-		if (pwrite(fd, bgra, rowBytes * var.yres, (off_t)nativeLine * row) != (ssize_t)(rowBytes * var.yres))
+		if (pwrite(fd, bgra, rowBytes * in.yres, (off_t)line * row) != (ssize_t)(rowBytes * in.yres))
 			WARN_LOG(RENDERER, "Panel: picture not written: %s", strerror(errno));
 	}
 	else
 	{
-		for (u32 y = 0; y < var.yres; y++)
-			if (pwrite(fd, bgra + (size_t)y * var.xres, rowBytes, (off_t)nativeLine * (row + y)) != (ssize_t)rowBytes)
+		for (u32 y = 0; y < in.yres; y++)
+			if (pwrite(fd, bgra + (size_t)y * in.xres, rowBytes, (off_t)line * (row + y)) != (ssize_t)rowBytes)
 			{
 				WARN_LOG(RENDERER, "Panel: picture not written: %s", strerror(errno));
 				break;
 			}
 	}
-	fb_var_screeninfo v = var;
+	fb_var_screeninfo v = in;
 	v.xoffset = 0;
 	v.yoffset = row;
+	if (borrow)
+	{
+		// Deadcast's mode, at this page, if fb0 is still in NextUI's
+		if (pictureNeedsMode && ioctl(fd, FBIOPUT_VSCREENINFO, &v) != 0)
+			WARN_LOG(RENDERER, "Panel: fb0 not in Deadcast's mode for pictures: %s", strerror(errno));
+		pictureNeedsMode = false;
+		v = in;
+		v.xoffset = 0;
+		v.yoffset = row;
+		ioctl(fd, FBIOPAN_DISPLAY, &v);
+		picturePage ^= 1;
+		return;
+	}
 	// the first: NextUI's mode, already at this page
 	if (!pictureMode && sizeDiffers() && ioctl(fd, FBIOPUT_VSCREENINFO, &v) != 0)
 		WARN_LOG(RENDERER, "Panel: fb0 not in its own mode for pictures: %s", strerror(errno));
@@ -634,11 +701,35 @@ void Panel::endPictures(GraphicsContext::AfterPictures after)
 	if (!pictures)
 		return;
 	pictures = false;
+	if (borrow)
+	{
+		if (after == GraphicsContext::AfterPictures::Stay)
+		{
+			// NextUI's page, shown again as Deadcast ends: the last picture there where the two modes are alike, else black
+			u8 *const to = mapped != nullptr ? mapped + (size_t)nativeLine * var.yoffset : nullptr;
+			if (to != nullptr && !sizeDiffers() && nativeLine == lineLength)
+				memmove(to, mapped + (size_t)lineLength * pictureRows[picturePage ^ 1], (size_t)nativeLine * var.yres);
+			else if (to != nullptr)
+				memset(to, 0, (size_t)nativeLine * var.yres);
+			if (to != nullptr)
+				__asm__ volatile("dsb st" ::: "memory");
+			return;
+		}
+		// no picture shown: still NextUI's mode, Deadcast's with the next frame
+		if (pictureNeedsMode)
+			modeAtFrame = true;
+		pictureNeedsMode = false;
+		// the last frame again, in the page the pictures left alone; else the next frame pans to its own
+		const int page = shownPage;
+		if (after == GraphicsContext::AfterPictures::LastFrame && page >= 0)
+			pan(page);
+		return;
+	}
 	if (after == GraphicsContext::AfterPictures::Stay && pictureMode)
 	{
 		// the last picture into NextUI's page too, so that it stays up through the return to NextUI's
 		// mode and page as Deadcast ends (a core switch's start page, a quit's last picture)
-		const u32 from = pictureRow + (picturePage ^ 1) * var.yres;
+		const u32 from = pictureRows[picturePage ^ 1];
 		const size_t bytes = (size_t)nativeLine * var.yres;
 		if (mapped != nullptr)
 		{
