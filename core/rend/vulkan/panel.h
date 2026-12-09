@@ -77,6 +77,8 @@ private:
 	// fb0's size differs in NextUI's mode and Deadcast's (the Brick's): pictures need NextUI's
 	bool sizeDiffers() const { return mode.xres != var.xres || mode.yres != var.yres; }
 	void matchGameRate();
+	void matchBrickRate(volatile u32 *regs);
+	void matchH700Rate(volatile u32 *regs);
 	void restoreRate();
 	bool readPage(int page, std::vector<u8>& rgb) const;
 
@@ -98,7 +100,15 @@ private:
 	bool pictureMode = false;		// fb0 in NextUI's mode for them
 	std::atomic<bool> modeAtFrame { false };	// back to Deadcast's mode with the next frame shown
 	float refresh = 60.f;
-	u32 dsiVtFound = 0;				// the DSI's frame register as found, when changed (matchGameRate)
+	// the display controller's timing registers changed (matchGameRate), as found and as set
+	struct RateReg
+	{
+		u32 offset;
+		u32 found;
+		u32 set;
+	};
+	uintptr_t rateBase = 0;
+	std::vector<RateReg> rateRegs;
 	vk::UniqueDeviceMemory memory;
 	std::vector<vk::UniqueImage> images;
 	std::vector<vk::UniqueImageView> views;

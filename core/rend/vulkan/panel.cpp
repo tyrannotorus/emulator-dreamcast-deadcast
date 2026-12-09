@@ -5,6 +5,7 @@
 #include "oslib/oslib.h"
 
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -151,8 +152,7 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 				format(), vk::ComponentMapping(), vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1))));
 	}
 	under.assign(Pages, Under());
-	if (deadcast::device::brick())
-		matchGameRate();
+	matchGameRate();
 	NOTICE_LOG(RENDERER, "Panel: %d x %d on %d x %d, %.2f Hz, fb0 rows %d to %d", mode.xres, mode.yres, var.xres, var.yres, refresh,
 			firstRow, firstRow + mode.yres * Pages - 1);
 	// NextUI's mode and picture until something is shown (the start page, then the first frame)
@@ -171,30 +171,44 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 	return true;
 }
 
-// Deadcast: the Brick's panel refreshes at about 60.2 Hz, a Dreamcast game at 59.94 Hz, so a frame was shown
-// twice every few seconds. While Deadcast runs, the DSI controller's frame is 788 lines instead of 784,
-// about 0.5% slower: close to the game's rate. Only when the register holds exactly the Brick panel's
-// timing; restored as found at the end. The display driver offers no way to it (DISP_LCD_SET_FPS fails).
+// Deadcast: the panel's refresh as close to the game's as its timing allows, so that no frame is skipped or
+// shown twice for the difference. The game's rate is Deadcast's, 200 MHz / (525 lines x 6355 cycles), 59.945 Hz
+// in VGA and 480i, on the crystal the panel's clock comes from too. Only on a timing as expected; every
+// register restored as found at the end, if it still holds what was written. The display drivers offer no way
+// to it (DISP_LCD_SET_FPS fails on the Brick).
+static constexpr double GameRate = (double)SH4_MAIN_CLOCK / (525.0 * 6355.0);
+
+// The Brick's panel refreshes at about 60.2 Hz: the DSI controller's frame 788 lines instead of 784, about 0.5%
+// slower.
 static constexpr uintptr_t DsiBase = 0x06504000;	// DSI0 (the display node's reg)
 static constexpr u32 DsiFrameReg = 0x1c;			// VT << 16 | lines shown
 static constexpr u32 BrickFrame = (784u << 16) | 768u;
 static constexpr u32 GameFrame = (788u << 16) | 768u;
 
-static volatile u32 *mapDsi(int& fd, void*& map)
+// The H700's LCD controller (TCON_LCD0) times the panel in dots of the pixel clock: the RG40XXH's 770 x 522
+// dots at 24 MHz are 59.71 Hz, a frame skipped every 4.5 s. The dots a line and the lines a frame are chosen
+// within a quarter of the panel's front porches of fb0's: on the RG40XXH 767 dots a line, 59.944 Hz, one frame
+// in 12 minutes.
+static constexpr uintptr_t TconBase = 0x06511000;
+static constexpr u32 TconLineReg = 0x4c;			// (dots a line - 1) << 16 | back porch and sync - 1
+static constexpr u32 TconFrameReg = 0x50;			// lines a frame x 2 << 16 | back porch and sync - 1
+static constexpr u32 TconTotal = 0x1fffu << 16;
+
+static volatile u32 *mapRegs(uintptr_t base, int& fd, void*& map)
 {
 	fd = open("/dev/mem", O_RDWR | O_SYNC);
 	if (fd < 0)
 		return nullptr;
-	map = mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, DsiBase);
+	map = mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, base);
 	if (map == MAP_FAILED)
 	{
 		::close(fd);
 		return nullptr;
 	}
-	return (volatile u32 *)((u8 *)map + DsiFrameReg);
+	return (volatile u32 *)map;
 }
 
-static void unmapDsi(int fd, void *map)
+static void unmapRegs(int fd, void *map)
 {
 	munmap(map, 0x1000);
 	::close(fd);
@@ -202,19 +216,29 @@ static void unmapDsi(int fd, void *map)
 
 void Panel::matchGameRate()
 {
+	rateBase = deadcast::device::brick() ? DsiBase : TconBase;
 	int memFd;
 	void *map;
-	volatile u32 *frame = mapDsi(memFd, map);
-	if (frame == nullptr)
+	volatile u32 *regs = mapRegs(rateBase, memFd, map);
+	if (regs == nullptr)
 	{
-		WARN_LOG(RENDERER, "Panel: the DSI's timing cannot be reached: %s", strerror(errno));
+		WARN_LOG(RENDERER, "Panel: the display controller's timing cannot be reached: %s", strerror(errno));
 		return;
 	}
-	const u32 found = *frame;
+	if (deadcast::device::brick())
+		matchBrickRate(regs);
+	else
+		matchH700Rate(regs);
+	unmapRegs(memFd, map);
+}
+
+void Panel::matchBrickRate(volatile u32 *regs)
+{
+	const u32 found = regs[DsiFrameReg / 4];
 	if (found == BrickFrame)
 	{
-		*frame = GameFrame;
-		dsiVtFound = found;
+		regs[DsiFrameReg / 4] = GameFrame;
+		rateRegs.push_back({ DsiFrameReg, found, GameFrame });
 		refresh = (float)(refresh * 784.0 / 788.0);
 		NOTICE_LOG(RENDERER, "Panel: 788 lines a frame (was 784): about %.2f Hz", refresh);
 	}
@@ -222,22 +246,91 @@ void Panel::matchGameRate()
 		refresh = (float)(refresh * 784.0 / 788.0);	// left so by a run that ended without restoring it
 	else
 		NOTICE_LOG(RENDERER, "Panel: the DSI's frame is %08x, not the Brick's: left as it is", found);
-	unmapDsi(memFd, map);
+}
+
+void Panel::matchH700Rate(volatile u32 *regs)
+{
+	// fb0's timing is the panel's own; its pixel clock to the kHz (fb0 gives the dot's length in picoseconds)
+	const u32 dots = var.xres + var.left_margin + var.right_margin + var.hsync_len;
+	const u32 lines = var.yres + var.upper_margin + var.lower_margin + var.vsync_len;
+	const double clock = var.pixclock != 0 ? std::round(1e9 / var.pixclock) * 1000.0 : 0.0;
+	if (clock == 0.0)
+	{
+		WARN_LOG(RENDERER, "Panel: fb0 gives no pixel clock: the panel's rate left as it is");
+		return;
+	}
+	u32 bestDots = dots, bestLines = lines;
+	double bestOff = std::abs(clock / ((double)dots * lines) - GameRate);
+	const int dotsRange = (int)var.right_margin / 4, linesRange = (int)var.lower_margin / 4;
+	for (int d = -dotsRange; d <= dotsRange; d++)
+		for (int l = -linesRange; l <= linesRange; l++)
+		{
+			const double off = std::abs(clock / ((double)(dots + d) * (lines + l)) - GameRate);
+			const int change = std::abs(d) + std::abs(l);
+			const int bestChange = std::abs((int)bestDots - (int)dots) + std::abs((int)bestLines - (int)lines);
+			if (off < bestOff - 1e-6 || (off < bestOff + 1e-6 && change < bestChange))
+			{
+				bestOff = off;
+				bestDots = dots + d;
+				bestLines = lines + l;
+			}
+		}
+
+	const u32 lineFound = regs[TconLineReg / 4], frameFound = regs[TconFrameReg / 4];
+	const u32 lineOwn = (lineFound & ~TconTotal) | ((dots - 1) << 16);
+	const u32 frameOwn = (frameFound & ~TconTotal) | ((lines * 2) << 16);
+	const u32 lineSet = (lineFound & ~TconTotal) | ((bestDots - 1) << 16);
+	const u32 frameSet = (frameFound & ~TconTotal) | ((bestLines * 2) << 16);
+	if (lineFound == lineSet && frameFound == frameSet && (lineSet != lineOwn || frameSet != frameOwn))
+	{
+		// left so by a run that ended without restoring it: fb0's timing back at the end
+		rateRegs.push_back({ TconLineReg, lineOwn, lineSet });
+		rateRegs.push_back({ TconFrameReg, frameOwn, frameSet });
+	}
+	else if (lineFound != lineOwn || frameFound != frameOwn)
+	{
+		WARN_LOG(RENDERER, "Panel: the LCD controller's timing (%08x %08x) is not fb0's %u x %u dots: the panel's rate "
+				"left as it is", lineFound, frameFound, dots, lines);
+		return;
+	}
+	else if (bestDots == dots && bestLines == lines)
+	{
+		NOTICE_LOG(RENDERER, "Panel: %u x %u dots at %.0f kHz, %.3f Hz: as close to the game's %.3f Hz as it gets",
+				dots, lines, clock / 1000.0, clock / ((double)dots * lines), GameRate);
+		return;
+	}
+	else
+	{
+		if (lineSet != lineFound)
+		{
+			regs[TconLineReg / 4] = lineSet;
+			rateRegs.push_back({ TconLineReg, lineFound, lineSet });
+		}
+		if (frameSet != frameFound)
+		{
+			regs[TconFrameReg / 4] = frameSet;
+			rateRegs.push_back({ TconFrameReg, frameFound, frameSet });
+		}
+	}
+	refresh = (float)(clock / ((double)bestDots * bestLines));
+	NOTICE_LOG(RENDERER, "Panel: %u x %u dots a frame (fb0's %u x %u) at %.0f kHz: %.4f Hz, the game's %.4f Hz",
+			bestDots, bestLines, dots, lines, clock / 1000.0, clock / ((double)bestDots * bestLines), GameRate);
 }
 
 void Panel::restoreRate()
 {
-	if (dsiVtFound == 0)
+	if (rateRegs.empty())
 		return;
 	int memFd;
 	void *map;
-	if (volatile u32 *frame = mapDsi(memFd, map))
+	if (volatile u32 *regs = mapRegs(rateBase, memFd, map))
 	{
-		if (*frame == GameFrame)
-			*frame = dsiVtFound;
-		unmapDsi(memFd, map);
+		for (const RateReg& reg : rateRegs)
+			if (regs[reg.offset / 4] == reg.set)
+				regs[reg.offset / 4] = reg.found;
+		unmapRegs(memFd, map);
 	}
-	dsiVtFound = 0;
+	rateRegs.clear();
 }
 
 void Panel::term()
