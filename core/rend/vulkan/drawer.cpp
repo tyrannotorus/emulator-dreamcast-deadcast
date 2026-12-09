@@ -758,6 +758,29 @@ void ScreenDrawer::Init(SamplerManager *samplerManager, ShaderManager *shaderMan
 	Drawer::Init(samplerManager, screenPipelineManager.get());
 }
 
+// Deadcast: whether the frame writes every pixel of the image: the background polygon (FillBGP, opaque, its depth test
+// always passing, drawn first) over all of the Dreamcast's frame (at most 480 lines on the screen; a textured
+// background's lines are the game's vertices), and the base scissor over all of the image
+bool ScreenDrawer::frameCoversImage() const
+{
+	if (baseScissor.offset.x > 0 || baseScissor.offset.y > 0
+			|| baseScissor.offset.x + (int)baseScissor.extent.width < (int)viewport.width
+			|| baseScissor.offset.y + (int)baseScissor.extent.height < (int)viewport.height
+			|| rendContext->verts.size() < 4)
+		return false;
+	const Vertex *bg = rendContext->verts.data();
+	float x0 = bg[0].x, x1 = bg[0].x, y0 = bg[0].y, y1 = bg[0].y;
+	for (int i = 1; i < 4; i++)
+	{
+		x0 = std::min(x0, bg[i].x);
+		x1 = std::max(x1, bg[i].x);
+		y0 = std::min(y0, bg[i].y);
+		y1 = std::max(y1, bg[i].y);
+	}
+	const float width = rendContext->scaler_ctl.hscale == 1 ? 1280.f : 640.f;
+	return x0 <= 0.f && x1 >= width && y0 <= 0.f && y1 >= 480.f;
+}
+
 vk::CommandBuffer ScreenDrawer::BeginRenderPass()
 {
 	if (!renderPassStarted)
@@ -775,7 +798,13 @@ vk::CommandBuffer ScreenDrawer::BeginRenderPass()
 			transitionNeeded[GetCurrentImage()] = false;
 		}
 
-		vk::RenderPass renderPass = clearNeeded[GetCurrentImage()] || rendContext->clearFramebuffer ? *renderPassClear : *renderPassLoad;
+		// Deadcast: cleared also when the frame writes every pixel of the image (frameCoversImage): nothing loaded
+		// would be seen. Loading is for the pixels a frame leaves, and costs the GPU a read of the whole image. The
+		// H700 for now: the Brick's turn comes with its measurement
+		matrices.CalcMatrices(rendContext, viewport.width, viewport.height);
+		SetBaseScissor(viewport);
+		vk::RenderPass renderPass = clearNeeded[GetCurrentImage()] || rendContext->clearFramebuffer
+				|| (deadcast::device::h700() && frameCoversImage()) ? *renderPassClear : *renderPassLoad;
 		clearNeeded[GetCurrentImage()] = false;
 		const std::array<vk::ClearValue, 2> clear_colors = { vk::ClearColorValue(std::array<float, 4> { 0.f, 0.f, 0.f, 1.f }), vk::ClearDepthStencilValue { 0.f, 0 } };
 		commandBuffer.beginRenderPass(vk::RenderPassBeginInfo(renderPass, *framebuffers[GetCurrentImage()],

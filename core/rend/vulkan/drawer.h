@@ -360,6 +360,7 @@ protected:
 	u32 GetSwapChainSize() override { return 2; }
 
 private:
+	bool frameCoversImage() const;
 	std::unique_ptr<PipelineManager> screenPipelineManager;
 
 	vk::UniqueRenderPass renderPassLoad;
