@@ -5,6 +5,7 @@
 #include "oslib/oslib.h"
 
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -235,6 +236,8 @@ void Panel::restoreRate()
 
 void Panel::term()
 {
+	if (shotThread.joinable())
+		shotThread.join();
 	if (thread.joinable())
 	{
 		{
@@ -262,7 +265,7 @@ void Panel::term()
 void Panel::waitWritable(u32 page)
 {
 	std::unique_lock<std::mutex> lock(mutex);
-	changed.wait(lock, [this] { return queuedCount - shownCount < 2; });
+	changed.wait(lock, [this, page] { return queuedCount - shownCount < 2 && heldPage != (int)page; });
 }
 
 void Panel::queue(u32 page, vk::Fence fence)
@@ -367,6 +370,58 @@ bool Panel::readShown(std::vector<u8>& rgb, int& width, int& height)
 		return false;
 	width = mode.xres;
 	height = mode.yres;
+	return readPage(page, rgb);
+}
+
+bool Panel::saveShown(const std::string& path)
+{
+	if (fd < 0 || shotBusy.exchange(true))
+		return false;
+	if (shotThread.joinable())
+		shotThread.join();
+	int page;
+	{
+		// a page on the screen is not being drawn into, and once held, is not until read: shownPage is
+		// stored before the frame after it counts as shown (showLoop), so the one read here is still
+		// on the screen, and waitWritable has not let it be drawn into
+		std::lock_guard<std::mutex> lock(mutex);
+		page = shownPage;
+		heldPage = page;
+	}
+	if (page < 0)
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		heldPage = -1;
+		shotBusy = false;
+		return false;
+	}
+	shotThread = std::thread([this, path, page] {
+		ThreadName _("deadcast-shot");
+		std::vector<u8> rgb;
+		const bool read = readPage(page, rgb);
+		{
+			std::lock_guard<std::mutex> lock(mutex);
+			heldPage = -1;
+		}
+		changed.notify_all();
+		FILE *f = read ? fopen(path.c_str(), "wb") : nullptr;
+		if (f != nullptr)
+		{
+			fprintf(f, "P6\n%d %d\n255\n", (int)mode.xres, (int)mode.yres);
+			fwrite(rgb.data(), 1, rgb.size(), f);
+			fclose(f);
+		}
+		else
+			ERROR_LOG(RENDERER, "Panel: shot %s not written: %s", path.c_str(), read ? strerror(errno) : "fb0 not read");
+		shotBusy = false;
+	});
+	return true;
+}
+
+bool Panel::readPage(int page, std::vector<u8>& rgb) const
+{
+	const int width = mode.xres;
+	const int height = mode.yres;
 	std::vector<u8> row(lineLength);
 	rgb.resize((size_t)width * height * 3);
 	for (int y = 0; y < height; y++)

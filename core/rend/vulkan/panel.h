@@ -44,6 +44,10 @@ public:
 	void drain();
 	// Deadcast: the frame on the screen as RGB rows, read back from fb0
 	bool readShown(std::vector<u8>& rgb, int& width, int& height);
+	// Deadcast: DEADCAST_SHOTS (spg.cpp): the frame on the screen written to path (PPM) by a thread of its own, so
+	// that the bench's shots cost the frames nothing (fb0 is read uncached: ~20 ms on the render thread, a frame
+	// skipped); its page is not drawn into until read (waitWritable). False while the last shot is being written
+	bool saveShown(const std::string& path);
 
 	// Deadcast: CPU-drawn pictures (the menu, the start page) between frames, at the panel's native size:
 	// fb0 in NextUI's mode, two pages of their own after ours, written then shown in turn.
@@ -68,6 +72,7 @@ private:
 	bool sizeDiffers() const { return mode.xres != var.xres || mode.yres != var.yres; }
 	void matchGameRate();
 	void restoreRate();
+	bool readPage(int page, std::vector<u8>& rgb) const;
 
 	vk::Device device;
 	int fd = -1;
@@ -104,6 +109,9 @@ private:
 	u64 queuedCount = 0;
 	u64 shownCount = 0;
 	bool stopping = false;
+	int heldPage = -1;				// being read by the shot thread (saveShown)
+	std::thread shotThread;
+	std::atomic<bool> shotBusy { false };
 	std::mutex cornersMutex;
 	// the pictures as runs of text pixels, worked out when they change
 	struct CornerRun

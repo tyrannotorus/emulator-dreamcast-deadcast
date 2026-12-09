@@ -174,6 +174,7 @@ public:
 	void setCorners(std::vector<Corner> corners) override { panel.setCorners(std::move(corners)); }
 	int frameWidth() const override { return (int)panel.extent().width; }
 	u64 framesShown() override { return panel.framesShown(); }
+	bool saveShown(const std::string& path) override { return panel.saveShown(path); }
 	bool showLastFrameAgain() override;
 	bool hasProvokingVertex() { return provokingVertexSupported; }
 	// Deadcast: the depth from the vertex shaders (1/W, scaled), the fragment shaders writing none, so the GPU tests

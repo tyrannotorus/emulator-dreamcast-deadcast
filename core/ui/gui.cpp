@@ -17,6 +17,7 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "gui.h"
+#include "wsi/context.h"
 #include "cfg/option.h"
 #include "emulator.h"
 #include "hw/pvr/Renderer_if.h"
@@ -442,21 +443,13 @@ void gui_cycleSaveStateSlot(int step)
 
 // the last frame rendered, written to path as a binary PPM (DEADCAST_SHOTS in spg.cpp);
 // uncompressed to keep the render thread's cost low
+// Deadcast: DEADCAST_SHOTS (spg.cpp): read and written off the render thread (GraphicsContext::saveShown), so a shot
+// costs the game no frame
 void gui_saveFrame(const std::string& path)
 {
-	gui_runOnUiThread([path]() {
-		std::vector<u8> rgb;
-		int width = 0;
-		int height = 0;
-		if (renderer == nullptr || !renderer->GetLastFrame(rgb, width, height))
-			return;
-		if (FILE *f = fopen(path.c_str(), "wb"))
-		{
-			fprintf(f, "P6\n%d %d\n255\n", width, height);
-			fwrite(rgb.data(), 1, rgb.size(), f);
-			fclose(f);
-		}
-	});
+	GraphicsContext *context = GraphicsContext::Instance();
+	if (context == nullptr || !context->saveShown(path))
+		WARN_LOG(COMMON, "shot %s skipped: no screen, or the last shot still being written", path.c_str());
 }
 
 void gui_takeScreenshot()

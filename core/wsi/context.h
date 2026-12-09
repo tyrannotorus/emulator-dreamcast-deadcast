@@ -63,6 +63,8 @@ public:
 	virtual int frameWidth() const { return 0; }
 	// frames that have reached the screen
 	virtual u64 framesShown() { return 0; }
+	// Deadcast: DEADCAST_SHOTS: the frame on the screen written to path (PPM) off the calling thread; false if not
+	virtual bool saveShown(const std::string& path) { return false; }
 	// the last frame drawn once more, between frames, for what is on it to change on a still screen; present() follows
 	virtual bool showLastFrameAgain() { return false; }
 
