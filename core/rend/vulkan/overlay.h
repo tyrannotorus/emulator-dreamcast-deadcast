@@ -38,6 +38,8 @@ public:
 	vk::CommandBuffer Prepare(vk::CommandPool commandPool, bool vmu, bool crosshair);
 	void Prepare(vk::CommandBuffer commandBuffer, bool vmu, bool crosshair);
 	void Draw(vk::CommandBuffer commandBuffer, vk::Extent2D viewport, float scaling, bool vmu, bool crosshair);
+	// Deadcast: whether Draw draws anything (VulkanContext::DirectFramePossible)
+	bool Needed(bool vmu, bool crosshair) const;
 
 private:
 	std::unique_ptr<Texture> createTexture(vk::CommandBuffer commandBuffer, int width, int height, const u8 *data);

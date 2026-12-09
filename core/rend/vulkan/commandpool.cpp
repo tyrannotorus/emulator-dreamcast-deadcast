@@ -38,6 +38,10 @@ void CommandPool::Init(size_t chainSize)
 			fences.push_back(device.createFenceUnique(vk::FenceCreateInfo(vk::FenceCreateFlagBits::eSignaled)));
 		}
 	}
+	// every index's own fence: Init comes with nothing in flight (the device idle, or the pool new)
+	submittedWith.clear();
+	for (const vk::UniqueFence& fence : fences)
+		submittedWith.push_back(*fence);
 	freeBuffers.resize(chainSize);
 	inFlightBuffers.resize(chainSize);
 	inFlightObjects.resize(chainSize);
@@ -66,6 +70,7 @@ void CommandPool::Term()
 	freeBuffers.clear();
 	inFlightBuffers.clear();
 	fences.clear();
+	submittedWith.clear();
 	commandPools.clear();
 }
 
@@ -78,7 +83,7 @@ void CommandPool::BeginFrame()
 	const unsigned long long waitStart = gpuKind >= 0 ? perfNow() : 0;
 	if (gpuKind >= 0)
 		perfTrace('g');
-	vk::Result res = device.waitForFences(fences[index].get(), true, UINT64_MAX);
+	vk::Result res = device.waitForFences(submittedWith[index], true, UINT64_MAX);
 	if (gpuKind >= 0)
 		perfTrace('G');
 	if (res != vk::Result::eSuccess)
@@ -97,7 +102,7 @@ void CommandPool::BeginFrame()
 	lastBuffers.clear();
 }
 
-void CommandPool::EndFrame()
+void CommandPool::EndFrame(vk::Fence fence)
 {
 	if (!frameStarted)
 		return;
@@ -134,9 +139,10 @@ void CommandPool::EndFrame()
 	}
 	// Deadcast: what this frame's commands copy, written (deadcast/uploadworker.h)
 	deadcast::upload::join();
-	device.resetFences(fences[index].get());
+	submittedWith[index] = fence ? fence : *fences[index];
+	device.resetFences(submittedWith[index]);
 	const unsigned long long submitStart = gpuKind >= 0 ? perfNow() : 0;
-	VulkanContext::Instance()->SubmitCommandBuffers(commandBuffers, *fences[index]);
+	VulkanContext::Instance()->SubmitCommandBuffers(commandBuffers, submittedWith[index]);
 	if (gpuKind >= 0)
 		perfSubmitted(0, submitStart);
 }
@@ -161,7 +167,7 @@ vk::CommandBuffer CommandPool::Allocate(bool submitLast)
 void CommandPool::EndFrameAndWait()
 {
 	EndFrame();
-	vk::Result res = device.waitForFences(fences[index].get(), true, UINT64_MAX);
+	vk::Result res = device.waitForFences(submittedWith[index], true, UINT64_MAX);
 	if (res != vk::Result::eSuccess)
 		WARN_LOG(RENDERER, "CommandPool::waitForCommandCompletion: waitForFences failed %d", (int)res);
 	inFlightObjects[index].clear();

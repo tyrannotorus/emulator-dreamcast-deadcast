@@ -33,13 +33,19 @@ public:
 	vk::Extent2D extent() const { return { mode.xres, mode.yres }; }
 	static constexpr vk::Format format() { return vk::Format::eB8G8R8A8Unorm; }
 	vk::ImageView view(u32 page) const { return *views[page]; }
+	vk::Image image(u32 page) const { return *images[page]; }
 	float refreshRate() const { return refresh; }
 
 	// before a frame is recorded into page: until it may be written (off the screen) and at most one
 	// frame waits to be shown
 	void waitWritable(u32 page);
-	// the frame recorded into page, submitted with fence: shown once the fence has signalled
-	void queue(u32 page, vk::Fence fence);
+	// the frame recorded into page, submitted with fence: shown once the fence has signalled. Its source: a frame
+	// drawn into the page from an image of its own (Drawn), drawn straight into it (Direct: the pixels under the
+	// corners are kept, so that a copy of the page can be shown clean), or a copy of another page (>= 0: that page's
+	// kept pixels go back first)
+	static constexpr int Drawn = -2;
+	static constexpr int Direct = -1;
+	void queue(u32 page, vk::Fence fence, int source = Drawn);
 	// until every frame queued is shown
 	void drain();
 	// Deadcast: the frame on the screen as RGB rows, read back from fb0
@@ -64,7 +70,7 @@ public:
 
 private:
 	void showLoop();
-	void drawCorners(u32 page);
+	void drawCorners(u32 page, int source);
 	void frameMode(u32 page);
 	void pan(u32 page);
 	void restoreMode();
@@ -101,6 +107,7 @@ private:
 	{
 		u32 page;
 		vk::Fence fence;
+		int source;
 	};
 	std::thread thread;
 	std::mutex mutex;
@@ -122,4 +129,11 @@ private:
 	};
 	std::vector<u32> cornerPixels;
 	std::vector<CornerRun> cornerRuns;
+	// Deadcast: per page drawn straight into (Direct, or a copy), the corners' runs and the frame's pixels under them
+	struct Under
+	{
+		std::vector<CornerRun> runs;
+		std::vector<u32> pixels;
+	};
+	std::vector<Under> under;
 };

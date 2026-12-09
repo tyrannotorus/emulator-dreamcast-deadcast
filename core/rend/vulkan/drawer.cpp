@@ -666,8 +666,12 @@ void ScreenDrawer::Init(SamplerManager *samplerManager, ShaderManager *shaderMan
 			commandPool->addToFlight(new Deleter(std::move(colorAttachments)));
 		if (depthAttachment)
 			commandPool->addToFlight(new Deleter(depthAttachment.release()));
+		if (!directFramebuffers.empty())
+			commandPool->addToFlight(new Deleter(std::move(directFramebuffers)));
+		directFramebuffers.clear();
 		transitionNeeded.clear();
 		clearNeeded.clear();
+		slotPages.clear();
 	}
 	this->viewport = viewport;
 	if (!depthAttachment)
@@ -681,9 +685,10 @@ void ScreenDrawer::Init(SamplerManager *samplerManager, ShaderManager *shaderMan
 
 	if (!renderPassLoad)
 	{
+		sceneFormat = GetContext()->DirectFrames() && !config::EmulateFramebuffer ? Panel::format() : vk::Format::eR8G8B8A8Unorm;
 		std::array<vk::AttachmentDescription, 2> attachmentDescriptions = {
 				// Color attachment
-				vk::AttachmentDescription(vk::AttachmentDescriptionFlags(), vk::Format::eR8G8B8A8Unorm, vk::SampleCountFlagBits::e1,
+				vk::AttachmentDescription(vk::AttachmentDescriptionFlags(), sceneFormat, vk::SampleCountFlagBits::e1,
 						vk::AttachmentLoadOp::eLoad, vk::AttachmentStoreOp::eStore,
 						vk::AttachmentLoadOp::eDontCare, vk::AttachmentStoreOp::eDontCare,
 						config::EmulateFramebuffer ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::eShaderReadOnlyOptimal,
@@ -716,6 +721,20 @@ void ScreenDrawer::Init(SamplerManager *samplerManager, ShaderManager *shaderMan
 				attachmentDescriptions,
 				subpass,
 				dependency));
+		if (sceneFormat == Panel::format())
+		{
+			// into a page (renderPassClear's formats, so the same pipelines): left in the layout the context's page
+			// render pass leaves pages in, for the display, and for a copy into another page or into an image
+			attachmentDescriptions[0].initialLayout = vk::ImageLayout::eUndefined;
+			attachmentDescriptions[0].finalLayout = vk::ImageLayout::eGeneral;
+			vk::SubpassDependency toPage(0, vk::SubpassExternal, vk::PipelineStageFlagBits::eColorAttachmentOutput,
+					vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eTransfer,
+					vk::AccessFlagBits::eColorAttachmentWrite, vk::AccessFlagBits::eHostRead | vk::AccessFlagBits::eTransferRead);
+			renderPassDirect = GetContext()->GetDevice().createRenderPassUnique(vk::RenderPassCreateInfo(vk::RenderPassCreateFlags(),
+					attachmentDescriptions,
+					subpass,
+					toPage));
+		}
 	}
 	size_t size = GetSwapChainSize();
 	if (colorAttachments.size() > size)
@@ -724,6 +743,7 @@ void ScreenDrawer::Init(SamplerManager *samplerManager, ShaderManager *shaderMan
 		framebuffers.resize(size);
 		transitionNeeded.resize(size);
 		clearNeeded.resize(size);
+		slotPages.resize(size);
 	}
 	else
 	{
@@ -740,7 +760,10 @@ void ScreenDrawer::Init(SamplerManager *samplerManager, ShaderManager *shaderMan
 				usage |= vk::ImageUsageFlagBits::eTransferSrc;
 			else
 				usage |= vk::ImageUsageFlagBits::eSampled;
-			colorAttachments.back()->Init(viewport.width, viewport.height, vk::Format::eR8G8B8A8Unorm, usage,
+			// a frame that went straight to a page is copied in for the next frame that loads the image (loadFromPage)
+			if (renderPassDirect)
+				usage |= vk::ImageUsageFlagBits::eTransferDst;
+			colorAttachments.back()->Init(viewport.width, viewport.height, sceneFormat, usage,
 					"COLOR ATTACHMENT " + std::to_string(colorAttachments.size() - 1));
 			attachments[0] = colorAttachments.back()->GetImageView();
 			vk::FramebufferCreateInfo createInfo(vk::FramebufferCreateFlags(), *renderPassLoad,
@@ -748,9 +771,11 @@ void ScreenDrawer::Init(SamplerManager *samplerManager, ShaderManager *shaderMan
 			framebuffers.push_back(GetContext()->GetDevice().createFramebufferUnique(createInfo));
 			transitionNeeded.push_back(true);
 			clearNeeded.push_back(true);
+			slotPages.push_back({ -1, 0 });
 		}
 	}
 	frameRendered = false;
+	directPage = -1;
 
 	if (!screenPipelineManager)
 		screenPipelineManager = std::make_unique<PipelineManager>();
@@ -787,27 +812,63 @@ vk::CommandBuffer ScreenDrawer::BeginRenderPass()
 	{
 		NewImage();
 		frameRendered = false;
-		vk::CommandBuffer commandBuffer = commandPool->Allocate(true);
-		commandBuffer.begin(vk::CommandBufferBeginInfo(vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
-
-		if (transitionNeeded[GetCurrentImage()])
-		{
-			setImageLayout(commandBuffer, colorAttachments[GetCurrentImage()]->GetImage(), vk::Format::eR8G8B8A8Unorm,
-					1, vk::ImageLayout::eUndefined,
-					emulateFramebuffer ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::eShaderReadOnlyOptimal);
-			transitionNeeded[GetCurrentImage()] = false;
-		}
 
 		// Deadcast: cleared also when the frame writes every pixel of the image (frameCoversImage): nothing loaded
 		// would be seen. Loading is for the pixels a frame leaves, and costs the GPU a read of the whole image. The
 		// H700 for now: the Brick's turn comes with its measurement
 		matrices.CalcMatrices(rendContext, viewport.width, viewport.height);
 		SetBaseScissor(viewport);
-		vk::RenderPass renderPass = clearNeeded[GetCurrentImage()] || rendContext->clearFramebuffer
-				|| (deadcast::device::h700() && frameCoversImage()) ? *renderPassClear : *renderPassLoad;
+		const bool clear = clearNeeded[GetCurrentImage()] || rendContext->clearFramebuffer
+				|| (deadcast::device::h700() && frameCoversImage());
 		clearNeeded[GetCurrentImage()] = false;
+		// Deadcast: and a cleared frame that the page pass would copy as it is goes straight into the page, taken now
+		// (VulkanContext::NewDirectFrame waits until it is writable)
+		directPage = -1;
+		if (clear && renderPassDirect && GetContext()->DirectFramePossible(viewport, getOutputFramebufferAspectRatio()))
+		{
+			try {
+				directPage = (int)GetContext()->NewDirectFrame();
+			} catch (const InvalidVulkanContext&) {
+				// no pages (made again, and failed): into the image, which PresentFrame then fails to show, as before
+				GetContext()->resize();
+			}
+		}
+
+		vk::CommandBuffer commandBuffer = commandPool->Allocate(true);
+		commandBuffer.begin(vk::CommandBufferBeginInfo(vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
+
+		if (transitionNeeded[GetCurrentImage()])
+		{
+			setImageLayout(commandBuffer, colorAttachments[GetCurrentImage()]->GetImage(), sceneFormat,
+					1, vk::ImageLayout::eUndefined,
+					emulateFramebuffer ? vk::ImageLayout::eTransferSrcOptimal : vk::ImageLayout::eShaderReadOnlyOptimal);
+			transitionNeeded[GetCurrentImage()] = false;
+		}
+
+		vk::RenderPass renderPass = clear ? *renderPassClear : *renderPassLoad;
+		vk::Framebuffer framebuffer = *framebuffers[GetCurrentImage()];
+		if (directPage >= 0)
+		{
+			renderPass = *renderPassDirect;
+			if (directFramebuffers.size() < GetContext()->GetSwapChainSize())
+				directFramebuffers.resize(GetContext()->GetSwapChainSize());
+			if (!directFramebuffers[directPage])
+			{
+				const std::array<vk::ImageView, 2> attachments = { GetContext()->PageView((u32)directPage), depthAttachment->GetImageView() };
+				directFramebuffers[directPage] = GetContext()->GetDevice().createFramebufferUnique(vk::FramebufferCreateInfo(
+						vk::FramebufferCreateFlags(), *renderPassDirect, attachments, viewport.width, viewport.height, 1));
+			}
+			framebuffer = *directFramebuffers[directPage];
+			slotPages[GetCurrentImage()] = { directPage, GetContext()->PagesTaken() };
+		}
+		else
+		{
+			if (!clear)
+				loadFromPage(commandBuffer);
+			slotPages[GetCurrentImage()].page = -1;
+		}
 		const std::array<vk::ClearValue, 2> clear_colors = { vk::ClearColorValue(std::array<float, 4> { 0.f, 0.f, 0.f, 1.f }), vk::ClearDepthStencilValue { 0.f, 0 } };
-		commandBuffer.beginRenderPass(vk::RenderPassBeginInfo(renderPass, *framebuffers[GetCurrentImage()],
+		commandBuffer.beginRenderPass(vk::RenderPassBeginInfo(renderPass, framebuffer,
 				vk::Rect2D( { 0, 0 }, viewport), clear_colors), vk::SubpassContents::eInline);
 		currentCommandBuffer = commandBuffer;
 		renderPassStarted = true;
@@ -834,10 +895,49 @@ void ScreenDrawer::EndRenderPass()
 	else
 	{
 		currentCommandBuffer.end();
-		commandPool->EndFrame();
+		// Deadcast: a frame drawn straight into a page signals the page's fence, which the panel waits for
+		commandPool->EndFrame(directPage >= 0 ? GetContext()->PageFence((u32)directPage) : vk::Fence());
 		aspectRatio = getOutputFramebufferAspectRatio();
 	}
 	currentCommandBuffer = nullptr;
 	Drawer::EndRenderPass();
 	frameRendered = true;
+}
+
+// Deadcast: a frame that loads its image, whose last frame went straight to a page: that page copied in first, as the
+// image would have held it. A page taken again since (pages taken by frames shown again on a still screen) no longer
+// has it: the image keeps the older frame, and the log says so. The copy carries the corners (counter, messages) the
+// panel drew on the page, where this frame leaves pixels
+void ScreenDrawer::loadFromPage(vk::CommandBuffer commandBuffer)
+{
+	const SlotPage slot = slotPages[GetCurrentImage()];
+	if (slot.page < 0)
+		return;
+	if (GetContext()->PagesTaken() - slot.taken >= GetContext()->GetSwapChainSize())
+	{
+		WARN_LOG(RENDERER, "ScreenDrawer: page %d reused since its frame: the frame loads an older one", slot.page);
+		return;
+	}
+	const vk::Image image = colorAttachments[GetCurrentImage()]->GetImage();
+	const vk::ImageSubresourceRange range(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1);
+	const std::array<vk::ImageMemoryBarrier, 2> before {
+		vk::ImageMemoryBarrier(vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eTransferWrite,
+				vk::AccessFlagBits::eTransferRead, vk::ImageLayout::eGeneral, vk::ImageLayout::eGeneral,
+				VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, GetContext()->PageImage((u32)slot.page), range),
+		vk::ImageMemoryBarrier(vk::AccessFlagBits::eShaderRead, vk::AccessFlagBits::eTransferWrite,
+				vk::ImageLayout::eShaderReadOnlyOptimal, vk::ImageLayout::eTransferDstOptimal,
+				VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image, range),
+	};
+	commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eTransfer
+			| vk::PipelineStageFlagBits::eFragmentShader, vk::PipelineStageFlagBits::eTransfer, {}, nullptr, nullptr, before);
+	const vk::ImageSubresourceLayers layers(vk::ImageAspectFlagBits::eColor, 0, 0, 1);
+	commandBuffer.copyImage(GetContext()->PageImage((u32)slot.page), vk::ImageLayout::eGeneral, image,
+			vk::ImageLayout::eTransferDstOptimal, vk::ImageCopy(layers, vk::Offset3D(), layers, vk::Offset3D(),
+			vk::Extent3D(viewport.width, viewport.height, 1)));
+	const vk::ImageMemoryBarrier after(vk::AccessFlagBits::eTransferWrite,
+			vk::AccessFlagBits::eColorAttachmentRead | vk::AccessFlagBits::eColorAttachmentWrite,
+			vk::ImageLayout::eTransferDstOptimal, vk::ImageLayout::eShaderReadOnlyOptimal,
+			VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image, range);
+	commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eColorAttachmentOutput,
+			{}, nullptr, nullptr, after);
 }

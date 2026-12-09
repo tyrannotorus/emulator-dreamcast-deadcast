@@ -214,6 +214,8 @@ bool VulkanContext::InitDevice()
 			ERROR_LOG(RENDERER, "Vulkan: the GPU has no depth clamp, which the depth from the vertex shaders needs");
 			return false;
 		}
+		// Deadcast: frames straight into the panel's pages on the H700 (DirectFrames)
+		directFrames = deadcast::device::h700();
 
 		float queuePriority = 1.0f;
 		vk::DeviceQueueCreateInfo deviceQueueCreateInfo(vk::DeviceQueueCreateFlags(), graphicsQueueIndex, 1, &queuePriority);
@@ -420,6 +422,7 @@ bool VulkanContext::recreateSwapChainIfNeeded()
 	{
 		CreateSwapChain();
 		lastFrameView = vk::ImageView();
+		lastDirectPage = -1;
 		return true;
 	}
 	else
@@ -432,6 +435,7 @@ void VulkanContext::NewFrame()
 	if (!IsValid())
 		throw InvalidVulkanContext();
 	currentImage = (currentImage + 1) % GetSwapChainSize();
+	pagesTaken++;
 	const unsigned long long waitStart = pageTimer.active() ? perfNow() : 0;
 	perfTrace('n');
 	panel.waitWritable(currentImage);
@@ -469,12 +473,13 @@ void VulkanContext::BeginRenderPass()
 			vk::SubpassContents::eInline);
 }
 
-void VulkanContext::EndFrame(vk::CommandBuffer overlayCmdBuffer)
+void VulkanContext::EndFrame(vk::CommandBuffer overlayCmdBuffer, bool inRenderPass)
 {
 	if (!IsValid())
 		return;
 	vk::CommandBuffer commandBuffer = *commandBuffers[currentImage];
-	commandBuffer.endRenderPass();
+	if (inRenderPass)
+		commandBuffer.endRenderPass();
 	if (pageTimer.active())
 		pageTimer.stop(commandBuffer, currentImage);
 	commandBuffer.end();
@@ -490,6 +495,7 @@ void VulkanContext::EndFrame(vk::CommandBuffer overlayCmdBuffer)
 	assert(rendering);
 	rendering = false;
 	renderDone = true;
+	queuedPage = currentImage;
 }
 
 void VulkanContext::present()
@@ -506,13 +512,15 @@ void VulkanContext::Present() noexcept
 {
 	if (renderDone)
 	{
-		panel.queue(currentImage, *drawFences[currentImage]);
+		panel.queue(queuedPage, *drawFences[queuedPage], queuedSource);
+		queuedSource = Panel::Drawn;
 		renderDone = false;
 	}
 	if (resized)
 		try {
 			CreateSwapChain();
 			lastFrameView = vk::ImageView();
+			lastDirectPage = -1;
 		} catch (const InvalidVulkanContext&) {
 		}
 }
@@ -579,6 +587,7 @@ extern Renderer *renderer;
 
 void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio) noexcept
 {
+	lastDirectPage = -1;
 	lastFrameView = imageView;
 	lastFrameExtent = extent;
 	lastFrameAR = aspectRatio;
@@ -605,6 +614,8 @@ void VulkanContext::PresentFrame(vk::Image image, vk::ImageView imageView, const
 
 bool VulkanContext::showLastFrameAgain()
 {
+	if (renderer != nullptr && renderer->RenderLastFrame() && lastDirectPage >= 0 && IsValid())
+		return showDirectFrameAgain();
 	if (renderer == nullptr || !renderer->RenderLastFrame() || !lastFrameView || !IsValid())
 		return false;
 	try {
@@ -612,6 +623,93 @@ bool VulkanContext::showLastFrameAgain()
 		BeginRenderPass();
 		DrawFrame(lastFrameView, lastFrameExtent, lastFrameAR);
 		EndFrame();
+		return true;
+	} catch (const InvalidVulkanContext&) {
+		resized = true;
+		return false;
+	}
+}
+
+// Deadcast: the page pass would copy the scene as it is: the scene the page's size, no shift, window box, rotation or
+// overlay
+bool VulkanContext::DirectFramePossible(const vk::Extent2D& extent, float aspectRatio) const
+{
+	if (!directFrames || width == 0 || extent.width != width || extent.height != height || config::Rotate90)
+		return false;
+	float shiftX, shiftY;
+	getVideoShift(shiftX, shiftY);
+	int dx = 0;
+	int dy = 0;
+	getWindowboxDimensions(width, height, aspectRatio, dx, dy, false);
+	return shiftX == 0.f && shiftY == 0.f && dx == 0 && dy == 0 && !overlay->Needed(config::FloatVMUs, true);
+}
+
+// Deadcast: NewFrame's waits, for a frame the ScreenDrawer draws straight into the page
+u32 VulkanContext::NewDirectFrame()
+{
+	recreateSwapChainIfNeeded();
+	if (!IsValid())
+		throw InvalidVulkanContext();
+	currentImage = (currentImage + 1) % GetSwapChainSize();
+	pagesTaken++;
+	const unsigned long long waitStart = pageTimer.active() ? perfNow() : 0;
+	perfTrace('n');
+	panel.waitWritable(currentImage);
+	try {
+		// the page's last frame done, and with it what was left for it to use (inFlightObjects)
+		vk::Result res = device->waitForFences(*drawFences[currentImage], true, UINT64_MAX);
+		if (res != vk::Result::eSuccess)
+			throw InvalidVulkanContext();
+	} catch (const vk::SystemError& e) {
+		WARN_LOG(RENDERER, "vk:SystemError: %s", e.what());
+		throw FlycastException("Vulkan system error");
+	}
+	perfTrace('N');
+	if (pageTimer.active())
+	{
+		perfRenderBlocked(1, waitStart);
+		pageTimer.collect(currentImage);
+	}
+	inFlightObjects[currentImage].clear();
+	return currentImage;
+}
+
+void VulkanContext::PresentDirectFrame(u32 page)
+{
+	lastFrameView = vk::ImageView();
+	lastDirectPage = (int)page;
+	queuedPage = page;
+	queuedSource = Panel::Direct;
+	renderDone = true;
+}
+
+// Deadcast: the last frame, drawn straight into its page, copied into the next one; the panel puts the pixels it kept
+// from under the corners back on the copy before drawing them again (Panel::queue)
+bool VulkanContext::showDirectFrameAgain()
+{
+	const u32 from = (u32)lastDirectPage;
+	try {
+		NewFrame();
+		vk::CommandBuffer commandBuffer = *commandBuffers[currentImage];
+		const vk::ImageSubresourceRange range(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1);
+		const std::array<vk::ImageMemoryBarrier, 2> before {
+			vk::ImageMemoryBarrier(vk::AccessFlagBits::eColorAttachmentWrite | vk::AccessFlagBits::eTransferWrite,
+					vk::AccessFlagBits::eTransferRead, vk::ImageLayout::eGeneral, vk::ImageLayout::eGeneral,
+					VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, panel.image(from), range),
+			vk::ImageMemoryBarrier(vk::AccessFlags(), vk::AccessFlagBits::eTransferWrite, vk::ImageLayout::eUndefined,
+					vk::ImageLayout::eGeneral, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, panel.image(currentImage), range),
+		};
+		commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eColorAttachmentOutput | vk::PipelineStageFlagBits::eTransfer,
+				vk::PipelineStageFlagBits::eTransfer, {}, nullptr, nullptr, before);
+		const vk::ImageSubresourceLayers layers(vk::ImageAspectFlagBits::eColor, 0, 0, 1);
+		commandBuffer.copyImage(panel.image(from), vk::ImageLayout::eGeneral, panel.image(currentImage), vk::ImageLayout::eGeneral,
+				vk::ImageCopy(layers, vk::Offset3D(), layers, vk::Offset3D(), vk::Extent3D(width, height, 1)));
+		const vk::MemoryBarrier after(vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eHostRead | vk::AccessFlagBits::eTransferRead);
+		commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost | vk::PipelineStageFlagBits::eTransfer,
+				{}, after, nullptr, nullptr);
+		EndFrame(vk::CommandBuffer(), false);
+		queuedSource = (int)from;
+		lastDirectPage = (int)currentImage;
 		return true;
 	} catch (const InvalidVulkanContext&) {
 		resized = true;

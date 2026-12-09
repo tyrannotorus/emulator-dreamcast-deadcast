@@ -116,6 +116,19 @@ vk::CommandBuffer VulkanOverlay::Prepare(vk::CommandPool commandPool, bool vmu, 
 	return cmdBuffer;
 }
 
+bool VulkanOverlay::Needed(bool vmu, bool crosshair) const
+{
+	if (vmu)
+		for (size_t i = 0; i < vmuTextures.size(); i++)
+			if (vmu_lcd_status[i])
+				return true;
+	if (crosshair)
+		for (size_t i = 0; i < config::CrosshairColor.size(); i++)
+			if (crosshairNeeded(i))
+				return true;
+	return false;
+}
+
 void VulkanOverlay::Draw(vk::CommandBuffer commandBuffer, vk::Extent2D viewport, float scaling, bool vmu, bool crosshair)
 {
 	QuadVertex vtx[] {

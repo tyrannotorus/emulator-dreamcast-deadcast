@@ -333,6 +333,9 @@ public:
 		screenPipelineManager.reset();
 		renderPassLoad.reset();
 		renderPassClear.reset();
+		renderPassDirect.reset();
+		directFramebuffers.clear();
+		slotPages.clear();
 		framebuffers.clear();
 		colorAttachments.clear();
 		depthAttachment.reset();
@@ -349,8 +352,11 @@ public:
 		if (!frameRendered)
 			return false;
 		frameRendered = false;
-		GetContext()->PresentFrame(colorAttachments[GetCurrentImage()]->GetImage(),
-				colorAttachments[GetCurrentImage()]->GetImageView(), viewport, aspectRatio);
+		if (directPage >= 0)
+			GetContext()->PresentDirectFrame((u32)directPage);
+		else
+			GetContext()->PresentFrame(colorAttachments[GetCurrentImage()]->GetImage(),
+					colorAttachments[GetCurrentImage()]->GetImageView(), viewport, aspectRatio);
 
 		return true;
 	}
@@ -361,7 +367,23 @@ protected:
 
 private:
 	bool frameCoversImage() const;
+	void loadFromPage(vk::CommandBuffer commandBuffer);
 	std::unique_ptr<PipelineManager> screenPipelineManager;
+
+	// Deadcast: a frame that would be copied into the panel page as it is goes straight into it (VulkanContext::
+	// DirectFrames: the H700): the image is the panel's format then, so that the pipelines suit both render passes
+	vk::Format sceneFormat = vk::Format::eR8G8B8A8Unorm;
+	vk::UniqueRenderPass renderPassDirect;
+	std::vector<vk::UniqueFramebuffer> directFramebuffers;	// per page
+	int directPage = -1;			// the page this frame goes to, -1 for its image
+	// per image: its last frame's page and the number it was taken at, when that frame went straight to a page
+	// (page -1: the image holds it), for a frame that loads the image (renderPassLoad)
+	struct SlotPage
+	{
+		int page;
+		u64 taken;
+	};
+	std::vector<SlotPage> slotPages;
 
 	vk::UniqueRenderPass renderPassLoad;
 	vk::UniqueRenderPass renderPassClear;

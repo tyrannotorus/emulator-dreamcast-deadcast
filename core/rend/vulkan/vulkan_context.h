@@ -109,7 +109,7 @@ public:
 	bool IsValid() { return width != 0 && height != 0; }
 	void NewFrame();
 	void BeginRenderPass();
-	void EndFrame(vk::CommandBuffer cmdBuffer = vk::CommandBuffer());
+	void EndFrame(vk::CommandBuffer cmdBuffer = vk::CommandBuffer(), bool inRenderPass = true);
 	void Present() noexcept;
 	void present() override;
 	void PresentFrame(vk::Image image, vk::ImageView imageView, const vk::Extent2D& extent, float aspectRatio) noexcept;
@@ -176,6 +176,19 @@ public:
 	u64 framesShown() override { return panel.framesShown(); }
 	bool saveShown(const std::string& path) override { return panel.saveShown(path); }
 	bool showLastFrameAgain() override;
+	// Deadcast: frames drawn by the ScreenDrawer straight into a panel page whenever the page pass would only copy
+	// them (DirectFramePossible): no page pass, one submit a frame. The H700 for now
+	bool DirectFrames() const { return directFrames; }
+	bool DirectFramePossible(const vk::Extent2D& extent, float aspectRatio) const;
+	// the next page, once writable: the frame is drawn into PageView(page) and submitted with PageFence(page), then
+	// PresentDirectFrame(page)
+	u32 NewDirectFrame();
+	vk::ImageView PageView(u32 page) const { return panel.view(page); }
+	vk::Image PageImage(u32 page) const { return panel.image(page); }
+	vk::Fence PageFence(u32 page) const { return *drawFences[page]; }
+	void PresentDirectFrame(u32 page);
+	// pages taken so far (NewFrame, NewDirectFrame): page p taken at number n holds its frame until n + pages
+	u64 PagesTaken() const { return pagesTaken; }
 	bool hasProvokingVertex() { return provokingVertexSupported; }
 	// Deadcast: the depth from the vertex shaders (1/W, scaled), the fragment shaders writing none, so the GPU tests
 	// depth before shading (shaders.cpp; a depth clamp and the viewport's depth range 0 to 1 go with it). The H700's
@@ -187,6 +200,7 @@ public:
 	// Deadcast: VK_EXT_host_image_copy enabled (the H700's malisx2): textures written by the CPU (Texture::hostCopy)
 	bool HostImageCopy() const { return hostImageCopy; }
 	bool recreateSwapChainIfNeeded();
+	bool showDirectFrameAgain();
 	void addToFlight(Deletable *object) override {
 		inFlightObjects[GetCurrentImageIndex()].emplace_back(object);
 	}
@@ -244,6 +258,11 @@ private:
 	bool fragmentStoresAndAtomics = false;
 	bool samplerAnisotropy = false;
 	bool vertexDepth = false;
+	bool directFrames = false;
+	int lastDirectPage = -1;		// the last frame's page when drawn straight into it (or a copy of one)
+	u32 queuedPage = 0;				// at Present: the page to show, and how it was drawn (Panel::queue)
+	int queuedSource = Panel::Drawn;
+	u64 pagesTaken = 0;
 	PFN_vkCmdSetIndexRangeMALISX2 indexRangeHint = nullptr;
 	bool hostImageCopy = false;
 	float maxSamplerAnisotropy = 0.f;

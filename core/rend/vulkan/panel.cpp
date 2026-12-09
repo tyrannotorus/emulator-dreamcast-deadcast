@@ -121,12 +121,17 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 	vk::ImportMemoryFdInfoKHR import(vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, (int)dmabuf.fd);	// the memory's once imported
 	memory = device.allocateMemoryUnique(vk::MemoryAllocateInfo(size, type, &import));
 
+	// the H700: frames drawn straight into pages, a page copied into another to be shown again (VulkanContext::
+	// DirectFrames)
+	vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc;
+	if (deadcast::device::h700())
+		usage |= vk::ImageUsageFlagBits::eTransferDst;
 	for (u32 i = 0; i < Pages; i++)
 	{
 		vk::ExternalMemoryImageCreateInfo external(vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT);
 		// as wide as fb0's lines: frames are drawn in its first mode.xres columns
 		vk::ImageCreateInfo imageCreateInfo(vk::ImageCreateFlags(), vk::ImageType::e2D, format(), vk::Extent3D(imageWidth, mode.yres, 1), 1, 1,
-				vk::SampleCountFlagBits::e1, vk::ImageTiling::eLinear, vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc,
+				vk::SampleCountFlagBits::e1, vk::ImageTiling::eLinear, usage,
 				vk::SharingMode::eExclusive, nullptr, vk::ImageLayout::eUndefined, &external);
 		images.push_back(device.createImageUnique(imageCreateInfo));
 		const vk::SubresourceLayout layout = device.getImageSubresourceLayout(*images.back(), vk::ImageSubresource(vk::ImageAspectFlagBits::eColor, 0, 0));
@@ -145,6 +150,7 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 		views.push_back(device.createImageViewUnique(vk::ImageViewCreateInfo(vk::ImageViewCreateFlags(), *images.back(), vk::ImageViewType::e2D,
 				format(), vk::ComponentMapping(), vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1))));
 	}
+	under.assign(Pages, Under());
 	if (deadcast::device::brick())
 		matchGameRate();
 	NOTICE_LOG(RENDERER, "Panel: %d x %d on %d x %d, %.2f Hz, fb0 rows %d to %d", mode.xres, mode.yres, var.xres, var.yres, refresh,
@@ -268,11 +274,11 @@ void Panel::waitWritable(u32 page)
 	changed.wait(lock, [this, page] { return queuedCount - shownCount < 2 && heldPage != (int)page; });
 }
 
-void Panel::queue(u32 page, vk::Fence fence)
+void Panel::queue(u32 page, vk::Fence fence, int source)
 {
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		frames.push_back({ page, fence });
+		frames.push_back({ page, fence, source });
 		queuedCount++;
 	}
 	changed.notify_all();
@@ -298,7 +304,7 @@ void Panel::showLoop()
 		vk::Result res = device.waitForFences(frame.fence, true, UINT64_MAX);
 		if (res != vk::Result::eSuccess)
 			WARN_LOG(RENDERER, "Panel: waitForFences failed %d", (int)res);
-		drawCorners(frame.page);
+		drawCorners(frame.page, frame.source);
 		if (modeAtFrame.exchange(false))
 			frameMode(frame.page);
 		pan(frame.page);
@@ -353,12 +359,29 @@ u64 Panel::framesShown()
 }
 
 // the frame's fence has signalled and nothing shows this page yet
-void Panel::drawCorners(u32 page)
+void Panel::drawCorners(u32 page, int source)
 {
 	std::lock_guard<std::mutex> lock(cornersMutex);
 	if (mapped == nullptr)
 		return;
 	u8 *start = mapped + (size_t)lineLength * (firstRow + page * mode.yres);
+	if (source >= 0)
+	{
+		// a copy of page source, made after its frame was queued: with the corners drawn on that page or not,
+		// its pixels under them go back (the source frame was shown before this one, so they are kept by now)
+		const Under& from = under[source];
+		for (const CornerRun& run : from.runs)
+			memcpy(start + run.offset, &from.pixels[run.source], (size_t)run.count * 4);
+	}
+	if (source != Drawn)
+	{
+		// the frame has no copy of its own (Direct): its pixels under the corners kept for a copy of it shown again
+		Under& kept = under[page];
+		kept.runs = cornerRuns;
+		kept.pixels.resize(cornerPixels.size());
+		for (const CornerRun& run : cornerRuns)
+			memcpy(&kept.pixels[run.source], start + run.offset, (size_t)run.count * 4);
+	}
 	for (const CornerRun& run : cornerRuns)
 		memcpy(start + run.offset, &cornerPixels[run.source], (size_t)run.count * 4);
 }

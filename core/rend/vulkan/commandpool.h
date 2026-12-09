@@ -31,7 +31,10 @@ public:
 	void Init(size_t chainSize = 2);
 	void Term();
 	void BeginFrame();
-	void EndFrame();
+	// Deadcast: fence, when given, is signalled by the frame's submission in place of the pool's own: a frame drawn
+	// straight into a panel page, whose fence the panel waits for (VulkanContext::PageFence). BeginFrame waits for it
+	// as for its own, before the index's command buffers are used again
+	void EndFrame(vk::Fence fence = nullptr);
 	void EndFrameAndWait();
 	vk::CommandBuffer Allocate(bool submitLast = false);
 	// Deadcast: each frame's GPU time measured, as kind (perfGpu), and the waits for it (DEADCAST_PERF)
@@ -52,6 +55,7 @@ private:
 	std::vector<bool> lastBuffers;
 	std::vector<vk::UniqueCommandPool> commandPools;
 	std::vector<vk::UniqueFence> fences;
+	std::vector<vk::Fence> submittedWith;	// Deadcast: per index, the fence its last submission signals (EndFrame)
 	// size should be the same as used by client: 2 for renderer (texCommandPool)
 	size_t chainSize;
 	std::vector<std::vector<std::unique_ptr<Deletable>>> inFlightObjects;
