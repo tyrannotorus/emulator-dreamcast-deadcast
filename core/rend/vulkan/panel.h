@@ -82,6 +82,7 @@ private:
 	void matchH700Rate(volatile u32 *regs);
 	void restoreRate();
 	bool readPage(int page, std::vector<u8>& rgb) const;
+	vk::Rect2D picture() const;
 
 	vk::Device device;
 	int fd = -1;

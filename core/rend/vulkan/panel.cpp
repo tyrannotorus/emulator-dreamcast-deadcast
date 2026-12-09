@@ -75,21 +75,29 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 	const double hz = var.pixclock != 0 ? 1e12 / (var.pixclock * line * rows) : 60.0;
 	refresh = hz >= 30 && hz <= 120 ? (float)hz : 60.f;
 
-	// 640 x 480, scaled by the display engine
+	// the Brick: 640 x 480, scaled by the display engine (a 4:3 picture on its 4:3 panel). An H700: the screen's own size,
+	// NextUI's: 640 x 480 drawn into it as it is, the rest black (VulkanContext::DrawFrame's window box), never
+	// stretched to the screen's shape (an RG SP's 720 x 480); straight into its pages where the screen is 640 x 480. Its
+	// mode's height only raised to all of fb0's pages, showing NextUI's page until the first frame.
 	mode = var;
-	if (var.xres >= 640 && var.yres >= 480)
+	if (deadcast::device::h700())
+	{
+		mode.yres_virtual = fix.smem_len / fix.line_length;
+		if (ioctl(fd, FBIOPUT_VSCREENINFO, &mode) != 0 || ioctl(fd, FBIOGET_VSCREENINFO, &mode) != 0
+				|| ioctl(fd, FBIOGET_FSCREENINFO, &fix) != 0 || mode.xres != var.xres || mode.yres != var.yres)
+		{
+			WARN_LOG(RENDERER, "Panel: fb0's height not raised to all of its pages");
+			restoreMode();
+			mode = var;
+			ioctl(fd, FBIOGET_FSCREENINFO, &fix);
+		}
+	}
+	else if (var.xres >= 640 && var.yres >= 480)
 	{
 		mode.xres = 640;
 		mode.yres = 480;
 		mode.xres_virtual = 640;
 		mode.xoffset = mode.yoffset = 0;
-		if (deadcast::device::h700())
-		{
-			// NextUI's mode is already 640 x 480 here, two pages high: all of fb0's pages, showing NextUI's
-			// page until the first frame
-			mode.yres_virtual = fix.smem_len / fix.line_length;
-			mode.yoffset = var.yoffset;
-		}
 		if (ioctl(fd, FBIOPUT_VSCREENINFO, &mode) != 0 || ioctl(fd, FBIOGET_VSCREENINFO, &mode) != 0
 				|| ioctl(fd, FBIOGET_FSCREENINFO, &fix) != 0 || mode.xres != 640 || mode.yres != 480)
 		{
@@ -314,22 +322,27 @@ void Panel::matchH700Rate(volatile u32 *regs)
 		WARN_LOG(RENDERER, "Panel: fb0 gives no pixel clock: the panel's rate left as it is");
 		return;
 	}
-	u32 bestDots = dots, bestLines = lines;
+	// the dots a line only, by a quarter of the front porch at most and 1% of the line: an RG SP's panel showed no picture
+	// with 9 lines fewer a frame (536 to 527, from 59.16 Hz). Left as it is unless that reaches the game's rate.
+	const u32 bestLines = lines;
+	u32 bestDots = dots;
 	double bestOff = std::abs(clock / ((double)dots * lines) - GameRate);
-	const int dotsRange = (int)var.right_margin / 4, linesRange = (int)var.lower_margin / 4;
+	const int dotsRange = std::min((int)var.right_margin / 4, (int)dots / 100);
 	for (int d = -dotsRange; d <= dotsRange; d++)
-		for (int l = -linesRange; l <= linesRange; l++)
+	{
+		const double off = std::abs(clock / ((double)(dots + d) * lines) - GameRate);
+		if (off < bestOff - 1e-6 || (off < bestOff + 1e-6 && std::abs(d) < std::abs((int)bestDots - (int)dots)))
 		{
-			const double off = std::abs(clock / ((double)(dots + d) * (lines + l)) - GameRate);
-			const int change = std::abs(d) + std::abs(l);
-			const int bestChange = std::abs((int)bestDots - (int)dots) + std::abs((int)bestLines - (int)lines);
-			if (off < bestOff - 1e-6 || (off < bestOff + 1e-6 && change < bestChange))
-			{
-				bestOff = off;
-				bestDots = dots + d;
-				bestLines = lines + l;
-			}
+			bestOff = off;
+			bestDots = dots + d;
 		}
+	}
+	if (bestOff > 0.01)
+	{
+		NOTICE_LOG(RENDERER, "Panel: %u x %u dots at %.0f kHz, %.3f Hz, left as it is: the game's %.3f Hz is out of reach",
+				dots, lines, clock / 1000.0, clock / ((double)dots * lines), GameRate);
+		return;
+	}
 
 	const u32 lineFound = regs[TconLineReg / 4], frameFound = regs[TconFrameReg / 4];
 	const u32 lineOwn = (lineFound & ~TconTotal) | ((dots - 1) << 16);
@@ -539,8 +552,9 @@ bool Panel::readShown(std::vector<u8>& rgb, int& width, int& height)
 	const int page = shownPage;
 	if (fd < 0 || page < 0)
 		return false;
-	width = mode.xres;
-	height = mode.yres;
+	const vk::Rect2D r = picture();
+	width = (int)r.extent.width;
+	height = (int)r.extent.height;
 	return readPage(page, rgb);
 }
 
@@ -578,7 +592,7 @@ bool Panel::saveShown(const std::string& path)
 		FILE *f = read ? fopen(path.c_str(), "wb") : nullptr;
 		if (f != nullptr)
 		{
-			fprintf(f, "P6\n%d %d\n255\n", (int)mode.xres, (int)mode.yres);
+			fprintf(f, "P6\n%u %u\n255\n", picture().extent.width, picture().extent.height);
 			fwrite(rgb.data(), 1, rgb.size(), f);
 			fclose(f);
 		}
@@ -589,18 +603,26 @@ bool Panel::saveShown(const std::string& path)
 	return true;
 }
 
+// the 4:3 picture in the screen's middle: all of a 4:3 screen, 640 x 480 of an RG SP's 720 x 480
+vk::Rect2D Panel::picture() const
+{
+	const u32 width = std::min(mode.xres, mode.yres * 4 / 3), height = std::min(mode.yres, mode.xres * 3 / 4);
+	return { { (int)(mode.xres - width) / 2, (int)(mode.yres - height) / 2 }, { width, height } };
+}
+
 bool Panel::readPage(int page, std::vector<u8>& rgb) const
 {
-	const int width = mode.xres;
-	const int height = mode.yres;
+	const vk::Rect2D r = picture();
+	const int width = (int)r.extent.width;
+	const int height = (int)r.extent.height;
 	std::vector<u8> row(lineLength);
 	rgb.resize((size_t)width * height * 3);
 	for (int y = 0; y < height; y++)
 	{
-		const off_t offset = (off_t)lineLength * (rowOf(page) + y);
+		const off_t offset = (off_t)lineLength * (rowOf(page) + r.offset.y + y) + (off_t)r.offset.x * 4;
 		if (mapped != nullptr)
 			memcpy(row.data(), mapped + offset, (size_t)width * 4);
-		else if (pread(fd, row.data(), lineLength, offset) != (ssize_t)lineLength)
+		else if (pread(fd, row.data(), (size_t)width * 4, offset) != (ssize_t)width * 4)
 			return false;
 		u8 *out = &rgb[(size_t)y * width * 3];
 		for (int x = 0; x < width; x++)
