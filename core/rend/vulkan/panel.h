@@ -92,6 +92,10 @@ private:
 	fb_var_screeninfo var{};		// as found: NextUI's mode and page
 	fb_var_screeninfo mode{};		// Deadcast's
 	u32 firstRow = 0;				// the first page's
+	// from one page's first row to the next's: a page's height, more where a page's bytes are not a multiple of the
+	// alignment the driver binds images at (an RGSP's 720 x 480 lines: 512 rows)
+	u32 pageRows = 0;
+	u32 rowOf(u32 page) const { return firstRow + page * pageRows; }
 	u32 lineLength = 0;				// fb0's, in bytes
 	std::atomic<int> shownPage { -1 };	// the page panned to last
 	u32 nativeLine = 0;				// fb0's line, in bytes, in NextUI's mode

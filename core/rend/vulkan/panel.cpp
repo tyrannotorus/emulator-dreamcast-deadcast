@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <numeric>
 #include <cstring>
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -100,21 +101,43 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 	}
 	firstRow = firstPage() * var.yres;
 	lineLength = fix.line_length;
+	pageRows = mode.yres;
 	borrow = false;
-	const u32 held = fix.line_length != 0 && mode.yres != 0 ? (u32)(fix.smem_len / ((size_t)fix.line_length * mode.yres)) : 0;
+	const u32 imageWidth = fix.line_length / 4;
+	// as wide as fb0's lines: frames are drawn in its first mode.xres columns
+	vk::ExternalMemoryImageCreateInfo external(vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT);
+	// the H700: frames drawn straight into pages, a page copied into another to be shown again (VulkanContext::
+	// DirectFrames)
+	vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc;
 	if (deadcast::device::h700())
+		usage |= vk::ImageUsageFlagBits::eTransferDst;
+	const vk::ImageCreateInfo imageCreateInfo(vk::ImageCreateFlags(), vk::ImageType::e2D, format(), vk::Extent3D(imageWidth, mode.yres, 1), 1, 1,
+			vk::SampleCountFlagBits::e1, vk::ImageTiling::eLinear, usage,
+			vk::SharingMode::eExclusive, nullptr, vk::ImageLayout::eUndefined, &external);
+	u32 held = 0;
+	if (deadcast::device::h700() && fix.line_length != 0 && fix.line_length % 4 == 0 && imageWidth >= mode.xres)
 	{
+		// each page's first row where its image can be bound: the driver's alignment (4096 bytes, 300 rows of 640 x 480
+		// exactly; an RGSP's 480 rows of 720 are not) a whole number of lines. DEADUI_FB_PAGE_ROWS (tests only): more.
+		const vk::DeviceSize align = device.getImageMemoryRequirements(*device.createImageUnique(imageCreateInfo)).alignment;
+		const u32 rowAlign = align > 1 ? (u32)(align / std::gcd<vk::DeviceSize>(align, fix.line_length)) : 1;
+		pageRows = (mode.yres + rowAlign - 1) / rowAlign * rowAlign;
+		if (const char *test = getenv("DEADUI_FB_PAGE_ROWS"); test != nullptr && (u32)atoi(test) > pageRows)
+			pageRows = ((u32)atoi(test) + rowAlign - 1) / rowAlign * rowAlign;
+		const u32 rows = fix.smem_len / fix.line_length;
+		held = rows >= mode.yres ? (rows - mode.yres) / pageRows + 1 : 0;
 		// the pages fb0 holds in Deadcast's mode (DEADUI_FB_PAGES, tests only: fewer): with room for both, NextUI's two
 		// for the pictures and four for the frames; else as many frames as it holds, the pictures borrowing two
 		u32 pages = held;
 		if (const char *test = getenv("DEADUI_FB_PAGES"); test != nullptr && atoi(test) > 0)
 			pages = std::min(pages, (u32)atoi(test));
-		NOTICE_LOG(RENDERER, "Panel: fb0 %u x %u (virtual %u x %u), %u bytes a line, %u bytes: %u pages of %u x %u%s", var.xres, var.yres,
-				var.xres_virtual, var.yres_virtual, fix.line_length, fix.smem_len, held, mode.xres, mode.yres,
-				pages != held ? ", fewer for this test" : "");
-		if (pages >= 6)
+		const u32 past = (2 * var.yres + rowAlign - 1) / rowAlign * rowAlign;	// NextUI's two
+		NOTICE_LOG(RENDERER, "Panel: fb0 %u x %u (virtual %u x %u), %u bytes a line, %u bytes, images at %u bytes: %u pages of %u x %u, %u rows apart%s",
+				var.xres, var.yres, var.xres_virtual, var.yres_virtual, fix.line_length, fix.smem_len, (u32)align, held, mode.xres, mode.yres,
+				pageRows, pages != held ? ", fewer for this test" : "");
+		if (pages >= 6 && past + 3 * pageRows + mode.yres <= rows)
 		{
-			firstRow = 2 * mode.yres;
+			firstRow = past;
 			Pages = 4;
 		}
 		else
@@ -124,12 +147,12 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 			borrow = true;
 		}
 	}
+	else
+		held = fix.line_length != 0 && mode.yres != 0 ? (u32)(fix.smem_len / ((size_t)fix.line_length * mode.yres)) : 0;
 	framePages = Pages;
-	const u32 imageWidth = fix.line_length / 4;
-	const vk::DeviceSize pageBytes = (vk::DeviceSize)fix.line_length * mode.yres;
-	const vk::DeviceSize size = (vk::DeviceSize)fix.line_length * (firstRow + mode.yres * Pages);
-	if (fix.line_length % 4 != 0 || imageWidth < mode.xres || Pages < 3 || size > fix.smem_len
-			|| mode.yres_virtual < firstRow + mode.yres * Pages)
+	const u32 rowsUsed = rowOf(Pages - 1) + mode.yres;
+	const vk::DeviceSize size = (vk::DeviceSize)fix.line_length * rowsUsed;
+	if (fix.line_length % 4 != 0 || imageWidth < mode.xres || Pages < 3 || size > fix.smem_len || mode.yres_virtual < rowsUsed)
 	{
 		char text[160];
 		snprintf(text, sizeof(text), "fb0 has too few pages: %u of %u x %u (%u bytes, %u a line), 3 needed", held, mode.xres, mode.yres,
@@ -155,26 +178,20 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 	vk::ImportMemoryFdInfoKHR import(vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, (int)dmabuf.fd);	// the memory's once imported
 	memory = device.allocateMemoryUnique(vk::MemoryAllocateInfo(size, type, &import));
 
-	// the H700: frames drawn straight into pages, a page copied into another to be shown again (VulkanContext::
-	// DirectFrames)
-	vk::ImageUsageFlags usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eTransferSrc;
-	if (deadcast::device::h700())
-		usage |= vk::ImageUsageFlagBits::eTransferDst;
 	for (u32 i = 0; i < Pages; i++)
 	{
-		vk::ExternalMemoryImageCreateInfo external(vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT);
-		// as wide as fb0's lines: frames are drawn in its first mode.xres columns
-		vk::ImageCreateInfo imageCreateInfo(vk::ImageCreateFlags(), vk::ImageType::e2D, format(), vk::Extent3D(imageWidth, mode.yres, 1), 1, 1,
-				vk::SampleCountFlagBits::e1, vk::ImageTiling::eLinear, usage,
-				vk::SharingMode::eExclusive, nullptr, vk::ImageLayout::eUndefined, &external);
 		images.push_back(device.createImageUnique(imageCreateInfo));
 		const vk::SubresourceLayout layout = device.getImageSubresourceLayout(*images.back(), vk::ImageSubresource(vk::ImageAspectFlagBits::eColor, 0, 0));
 		const vk::MemoryRequirements req = device.getImageMemoryRequirements(*images.back());
-		const vk::DeviceSize offset = (vk::DeviceSize)fix.line_length * firstRow + i * pageBytes;
+		const vk::DeviceSize offset = (vk::DeviceSize)fix.line_length * rowOf(i);
 		if (layout.rowPitch != fix.line_length || layout.offset != 0 || !(req.memoryTypeBits & (1u << type))
 				|| offset % req.alignment != 0 || offset + req.size > size)
 		{
-			error = "fb0's pages cannot be images";
+			char text[200];
+			snprintf(text, sizeof(text), "fb0's pages cannot be images: page %u at %llu bytes (%llu aligned), %llu a row (fb0's %u), %llu bytes of %llu",
+					i, (unsigned long long)offset, (unsigned long long)req.alignment, (unsigned long long)layout.rowPitch, fix.line_length,
+					(unsigned long long)(offset + req.size), (unsigned long long)size);
+			error = text;
 			images.clear();
 			memory.reset();
 			restoreMode();
@@ -187,7 +204,7 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 	under.assign(Pages, Under());
 	matchGameRate();
 	NOTICE_LOG(RENDERER, "Panel: %d x %d on %d x %d, %.2f Hz, fb0 rows %d to %d, %u pages%s", mode.xres, mode.yres, var.xres, var.yres,
-			refresh, firstRow, firstRow + mode.yres * Pages - 1, Pages, borrow ? ", the pictures in two of them" : "");
+			refresh, firstRow, rowsUsed - 1, Pages, borrow ? ", the pictures in two of them" : "");
 	// NextUI's mode and picture until something is shown (the start page, then the first frame)
 	if (sizeDiffers())
 	{
@@ -490,7 +507,7 @@ void Panel::drawCorners(u32 page, int source)
 	std::lock_guard<std::mutex> lock(cornersMutex);
 	if (mapped == nullptr)
 		return;
-	u8 *start = mapped + (size_t)lineLength * (firstRow + page * mode.yres);
+	u8 *start = mapped + (size_t)lineLength * rowOf(page);
 	if (source >= 0)
 	{
 		// a copy of page source, made after its frame was queued: with the corners drawn on that page or not,
@@ -575,7 +592,7 @@ bool Panel::readPage(int page, std::vector<u8>& rgb) const
 	rgb.resize((size_t)width * height * 3);
 	for (int y = 0; y < height; y++)
 	{
-		const off_t offset = (off_t)lineLength * (firstRow + page * mode.yres + y);
+		const off_t offset = (off_t)lineLength * (rowOf(page) + y);
 		if (mapped != nullptr)
 			memcpy(row.data(), mapped + offset, (size_t)width * 4);
 		else if (pread(fd, row.data(), lineLength, offset) != (ssize_t)lineLength)
@@ -605,7 +622,7 @@ bool Panel::beginPictures(int& width, int& height)
 		u32 n = 0;
 		for (int p = (int)framePages - 1; p >= 0 && n < 2; p--)
 			if (p != shown)
-				pictureRows[n++] = firstRow + (u32)p * mode.yres;
+				pictureRows[n++] = rowOf((u32)p);
 		picturePage = 0;
 		pictures = true;
 		pictureMode = false;
@@ -618,7 +635,7 @@ bool Panel::beginPictures(int& width, int& height)
 	u32 row = 0;
 	if (deadcast::device::brick())
 	{
-		const u64 ours = (u64)lineLength * (firstRow + pages() * mode.yres);
+		const u64 ours = (u64)lineLength * (rowOf(pages() - 1) + mode.yres);
 		row = (u32)((ours + nativeLine - 1) / nativeLine);
 		if (row < var.yoffset + var.yres && row + 2 * var.yres > var.yoffset)
 			row = var.yoffset + var.yres;
@@ -763,7 +780,7 @@ void Panel::frameMode(u32 page)
 {
 	fb_var_screeninfo v = mode;
 	v.xoffset = 0;
-	v.yoffset = firstRow + page * mode.yres;
+	v.yoffset = rowOf(page);
 	fb_fix_screeninfo fix{};
 	if (sizeDiffers()
 			&& (ioctl(fd, FBIOPUT_VSCREENINFO, &v) != 0 || ioctl(fd, FBIOGET_FSCREENINFO, &fix) != 0 || fix.line_length != lineLength))
@@ -786,7 +803,7 @@ void Panel::pan(u32 page)
 {
 	fb_var_screeninfo v = mode;
 	v.xoffset = 0;
-	v.yoffset = firstRow + page * mode.yres;
+	v.yoffset = rowOf(page);
 	if (ioctl(fd, FBIOPAN_DISPLAY, &v) != 0)
 	{
 		static bool told;
