@@ -23,10 +23,12 @@ Kind detect()
 	exit(1);
 }
 
-// NextUI's JOY_* codes (workspace/<platform>/platform/platform.h); the Brick's L3 and R3 are its FN1 and FN2,
-// its triggers trimui_inputd's axes 2 (L2) and 5 (R2)
-constexpr Pad BrickPad { 1, 0, 3, 2, 4, 5, 2, 5, 9, 10, 6, 7, 8, 13, 14, true, "FN1", "FN2" };
-constexpr Pad H700Pad { 0, 1, 3, 2, 4, 5, 10, 11, 9, 12, 6, 7, 8, 15, 16, false, "L3", "R3" };
+// The Brick: NextUI's JOY_* codes (workspace/tg5040/platform/platform.h), its L3 and R3 its FN1 and FN2, its triggers
+// trimui_inputd's axes 2 (L2) and 5 (R2). The H700: NextUI's SDL numbers its keys the same way (A 1, B 0, the
+// triggers axes 2 and 5), read on the RG40XXH; NextUI's h700 JOY_* (A 0, B 1, the triggers buttons 10 and 11) are not
+// what its SDL gives.
+constexpr Pad BrickPad { 1, 0, 3, 2, 4, 5, 2, 5, 9, 10, 6, 7, 8, 13, 14, "FN1", "FN2" };
+constexpr Pad H700Pad { 1, 0, 3, 2, 4, 5, 2, 5, 9, 10, 6, 7, 8, 13, 14, "L3", "R3" };
 
 }
 

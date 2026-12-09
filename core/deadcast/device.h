@@ -16,14 +16,12 @@ inline bool h700() { return kind() == Kind::H700; }
 // "tg5040" or "h700"
 const char *platformName();
 
-// the pad's buttons as SDL numbers them on this handheld (NextUI's JOY_* codes), and the d-pad as
-// Deadcast's hat codes; NoCode where the handheld has none
+// the pad's buttons as the device's SDL numbers them on this handheld, and the d-pad as Deadcast's hat codes;
+// NoCode where the handheld has none. L2 and R2 are axes (positive when pressed) on both.
 constexpr u32 NoCode = ~0u;
 struct Pad
 {
 	u32 a, b, x, y, l1, r1, l2, r2, l3, r3, select, start, menu, minus, plus;
-	// the triggers are axes on the Brick (trimui_inputd's pad), buttons on the H700
-	bool triggerAxes;
 	const char *l3Name, *r3Name;
 };
 const Pad& pad();

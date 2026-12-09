@@ -157,10 +157,10 @@ std::string inputName(const InputMapping::InputDef& input)
 	const deadcast::device::Pad& pad = deadcast::device::pad();
 	if (input.is_axis())
 	{
-		// the Brick's triggers
-		if (pad.triggerAxes && input.code == pad.l2 && input.type == InputMapping::InputDef::InputType::AXIS_POS)
+		// the triggers
+		if (input.code == pad.l2 && input.type == InputMapping::InputDef::InputType::AXIS_POS)
 			return "L2";
-		if (pad.triggerAxes && input.code == pad.r2 && input.type == InputMapping::InputDef::InputType::AXIS_POS)
+		if (input.code == pad.r2 && input.type == InputMapping::InputDef::InputType::AXIS_POS)
 			return "R2";
 		return "AXIS " + std::to_string(input.code) + input.get_suffix();
 	}
@@ -171,8 +171,6 @@ std::string inputName(const InputMapping::InputDef& input)
 	if (code == pad.y) return "Y";
 	if (code == pad.l1) return "L1";
 	if (code == pad.r1) return "R1";
-	if (!pad.triggerAxes && code == pad.l2) return "L2";
-	if (!pad.triggerAxes && code == pad.r2) return "R2";
 	if (code == pad.l3) return pad.l3Name;
 	if (code == pad.r3) return pad.r3Name;
 	if (code == pad.select) return "SELECT";
