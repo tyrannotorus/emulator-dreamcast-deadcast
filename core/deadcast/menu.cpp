@@ -385,8 +385,8 @@ void drawLink(int ox)
 	const std::string under = failed ? st.linkFailure : linkHint(s.via);
 	const bool shown = failed || title != "Connected";
 	// left-aligned with the pages' rows, in the middle of the room between the title and the buttons
-	const int x = ox + ui::Padding + ui::ButtonPadding;
-	const int width = c.width() - (ui::Padding + ui::ButtonPadding) * 2;
+	const int x = ox + ui::padding() + ui::buttonPadding();
+	const int width = c.width() - (ui::padding() + ui::buttonPadding()) * 2;
 	const std::vector<std::string> lines = ui::wrap(large, title, width);
 	std::vector<std::string> wrapped;
 	for (size_t start = 0, end; !under.empty() && start <= under.size(); start = end + 1)
@@ -399,8 +399,8 @@ void drawLink(int ox)
 	}
 	const int gap = wrapped.empty() ? 0 : S(4);
 	const int height = (int)lines.size() * large.lineHeight() + gap + (int)wrapped.size() * small.lineHeight();
-	const int top = ui::Padding + ui::PillSize;
-	int y = top + (c.height() - ui::Padding - ui::PillSize - top - height) / 2;
+	const int top = ui::padding() + ui::pillSize();
+	int y = top + (c.height() - ui::padding() - ui::pillSize() - top - height) / 2;
 	for (const std::string& l : lines)
 	{
 		c.text(large, l, x, y + large.ascent(), ui::White);
@@ -573,15 +573,15 @@ void updatePreview()
 	stbi_image_free(rgb);
 }
 
-// the selected slot's saved state, at the right of a page drawn at ox, the slots under it
+// the selected slot's saved state, at the right of a page drawn at ox, the slots under it: half the screen's width, 4:3
 void drawPreview(int ox)
 {
 	Canvas& c = ui::canvas();
 	const int hw = c.width() / 2;
-	const int hh = c.height() / 2;
+	const int hh = hw * 3 / 4;
 	const int pw = hw + S(4 * 2);
 	const int ph = hh + S(4 * 2 + 6 + 4);
-	int x = ox + c.width() - pw - ui::Padding;
+	int x = ox + c.width() - pw - ui::padding();
 	int y = (c.height() - ph) / 2;
 	c.roundRect(x, y, pw, ph, S(4), ui::White);
 	x += S(4);
@@ -740,19 +740,19 @@ std::string biosFolder()
 	return list.substr(0, list.find(':'));
 }
 
-// which BIOS file to copy where, then how to leave
+// which BIOS file to copy where, then how to leave: the start page's sizes (the Brick's pixels, scaled as the menu)
 void drawBiosPage()
 {
 	Canvas& c = ui::canvas();
 	Font& big = ui::fonts().page;
 	Font& text = ui::fonts().pageText;
-	const int width = std::min(c.width() - 120, 904);
+	const int width = std::min(c.width() - S(40), S(904 / 3.f));
 	const std::vector<std::string> title = ui::wrap(big, "Deadcast needs " + biosName(st.biosFile), width);
 	const std::vector<std::string> body = ui::wrap(text, "Copy " + st.biosFile + " into this folder:", width);
 	const std::string folder = biosFolder();
-	const int bar = text.lineHeight() + 16;
-	const int height = (int)title.size() * big.lineHeight() + 18 + (int)body.size() * text.lineHeight() + 14 + bar + 36
-			+ text.lineHeight();
+	const int bar = text.lineHeight() + S(16 / 3.f);
+	const int height = (int)title.size() * big.lineHeight() + S(6) + (int)body.size() * text.lineHeight() + S(14 / 3.f) + bar
+			+ S(12) + text.lineHeight();
 	int y = (c.height() - height) / 2;
 	auto line = [&](Font& font, const std::string& s, u32 rgb) {
 		c.text(font, s, (c.width() - font.measure(s)) / 2, y + font.ascent(), rgb);
@@ -761,15 +761,15 @@ void drawBiosPage()
 	c.clear(ui::Black);
 	for (const std::string& s : title)
 		line(big, s, ui::White);
-	y += 18;
+	y += S(6);
 	for (const std::string& s : body)
 		line(text, s, ui::TextGray);
-	y += 14;
-	const int barWidth = text.measure(folder) + 48;
-	c.roundRect((c.width() - barWidth) / 2, y, barWidth, bar, 12, 0x2a2a2a);
-	y += 8;
+	y += S(14 / 3.f);
+	const int barWidth = text.measure(folder) + S(16);
+	c.roundRect((c.width() - barWidth) / 2, y, barWidth, bar, S(4), 0x2a2a2a);
+	y += S(8 / 3.f);
 	line(text, folder, ui::White);
-	y += 8 + 36;
+	y += S(8 / 3.f) + S(12);
 	line(text, "Press A or B to exit", ui::White);
 }
 
