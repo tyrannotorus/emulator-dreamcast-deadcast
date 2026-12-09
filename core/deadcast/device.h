@@ -3,6 +3,8 @@
 #pragma once
 #include "types.h"
 
+#include <string>
+
 namespace deadcast::device
 {
 
@@ -15,6 +17,10 @@ inline bool brick() { return kind() == Kind::Brick; }
 inline bool h700() { return kind() == Kind::H700; }
 // "tg5040" or "h700"
 const char *platformName();
+// The Vulkan driver to open directly: the H700's, malisx2 in the pak's lib/ (beside deadcast); empty on the Brick,
+// whose system Vulkan loader is used, or if deadcast's own path cannot be read. A recomp module gets it as
+// DEADCAST_VULKAN_DRIVER.
+std::string vulkanDriver();
 
 // the pad's buttons as the device's SDL numbers them on this handheld, and the d-pad as Deadcast's hat codes;
 // NoCode where the handheld has none. L2 and R2 are axes (positive when pressed) on both.

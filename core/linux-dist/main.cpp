@@ -11,6 +11,7 @@
 #include "oslib/oslib.h"
 #include "oslib/i18n.h"
 #include "stdclass.h"
+#include "deadcast/device.h"
 #include "deadcast/menu.h"
 #include "recomp.h"
 #include "version.h"
@@ -272,6 +273,9 @@ int main(int argc, char* argv[])
 	deadui::recomp::tidy();
 	if (deadui::recomp::get("app.version") != DEADCAST_VERSION)
 		deadui::recomp::set("app.version", DEADCAST_VERSION);
+	// a recomp module opens the Vulkan driver Deadcast does (an H700 has no Vulkan loader of its own)
+	if (const std::string driver = deadcast::device::vulkanDriver(); !driver.empty())
+		setenv("DEADCAST_VULKAN_DRIVER", driver.c_str(), 1);
 	if (argc > 1)
 		deadui::recomp::runChosen(argv[1], [] {
 			static const bool once = (setDirectories(), true);

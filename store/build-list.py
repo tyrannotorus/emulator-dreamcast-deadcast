@@ -85,6 +85,9 @@ def module_entry(asset):
              ("sha256", hashlib.sha256(data).hexdigest())]
     if cfg.get("needs"):
         entry.append(("needs", cfg["needs"]))
+    # the handhelds it plays on; none: the TrimUI Brick only (Deadcast's recomp.h)
+    if cfg.get("platform"):
+        entry.append(("platform", cfg["platform"]))
     entry.append(("info", json.dumps(store, ensure_ascii=False, separators=(",", ":"))))
     entry += [("disc", d) for d in discs]
     return entry

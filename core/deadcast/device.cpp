@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unistd.h>
 
 namespace deadcast::device
 {
@@ -46,6 +47,19 @@ const char *platformName()
 const Pad& pad()
 {
 	return brick() ? BrickPad : H700Pad;
+}
+
+std::string vulkanDriver()
+{
+	if (brick())
+		return "";
+	char exe[512];
+	const ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+	if (len <= 0)
+		return "";
+	exe[len] = '\0';
+	const std::string path(exe);
+	return path.substr(0, path.rfind('/')) + "/lib/libvulkan_malisx2.so";
 }
 
 }

@@ -52,16 +52,12 @@ static PFN_vkGetInstanceProcAddr openVulkan()
 			ERROR_LOG(RENDERER, "Vulkan entry point vkGetInstanceProcAddr not found");
 		return getInstanceProcAddr;
 	}
-	char exe[512];
-	const ssize_t len = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-	if (len <= 0)
+	const std::string path = deadcast::device::vulkanDriver();
+	if (path.empty())
 	{
 		ERROR_LOG(RENDERER, "Vulkan: no path to deadcast: %s", strerror(errno));
 		return nullptr;
 	}
-	exe[len] = '\0';
-	std::string path(exe);
-	path = path.substr(0, path.rfind('/')) + "/lib/libvulkan_malisx2.so";
 	static vk::detail::DynamicLoader dl(path);
 	using Negotiate = VkResult (VKAPI_PTR *)(uint32_t *);
 	Negotiate negotiate = dl.getProcAddress<Negotiate>("vk_icdNegotiateLoaderICDInterfaceVersion");
