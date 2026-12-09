@@ -113,13 +113,9 @@ DynarecCodeEntryPtr DYNACALL bm_GetCodeByVAddr(u32 addr)
 		switch (addr)
 		{
 #ifdef USE_WINCE_HACK
-		case 0xfffffde7: // GetTickCount
-			// This should make this syscall faster
-			Sh4cntx.r[0] = sh4_sched_now64() * 1000 / SH4_MAIN_CLOCK;
-			Sh4cntx.pc = Sh4cntx.pr;
-			Sh4cntx.cycle_counter -= 100;
-			break;
-
+		// Deadcast: no GetTickCount (0xfffffde7) shortcut: emulated time since power-on is not Windows CE's tick
+		// count, which starts with its kernel; the kernel answers. Sega Rally 2 (USA)'s loader, given the
+		// shortcut's, never asked for its next file and waited for good.
 		case 0xfffffd05: // QueryPerformanceCounter(u64 *)
 			{
 				bool isRam;
