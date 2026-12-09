@@ -23,6 +23,8 @@ namespace aica { extern u32 aicaStatReads, aicaStatWrites, aicaStatMeets; extern
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <cerrno>
 #include <pthread.h>
 #include <time.h>
 
@@ -64,9 +66,21 @@ float sh4WaitedMs;
 static const bool perfEnabled = std::getenv("DEADCAST_PERF") != nullptr;
 // Deadcast: and with DEADCAST_SHOTS=<folder>, the frame as rendered every 5 s, in <folder>/shot-<N>s.ppm
 static const char *const perfShots = std::getenv("DEADCAST_SHOTS");
-// Deadcast: DEADCAST_DUMP_RAM=<file> writes main RAM there once, 20 s in (or DEADCAST_DUMP_RAM_AT seconds)
+// Deadcast: DEADCAST_DUMP_RAM=<file> writes main RAM there once, 20 s in (or DEADCAST_DUMP_RAM_AT seconds); with
+// DEADCAST_DUMP_RAM_AT=<s>,<s>,... once at each of them, to <file>-<s>s.bin
 static const char *const perfDumpRam = std::getenv("DEADCAST_DUMP_RAM");
-static const u64 perfDumpRamAt = (std::getenv("DEADCAST_DUMP_RAM_AT") != nullptr ? atoi(std::getenv("DEADCAST_DUMP_RAM_AT")) : 20) * 1000000ull;
+static std::vector<u32> perfDumpRamSeconds()
+{
+	std::vector<u32> seconds;
+	const char *at = std::getenv("DEADCAST_DUMP_RAM_AT");
+	for (const char *p = at != nullptr ? at : "20"; *p != '\0'; )
+	{
+		char *end;
+		seconds.push_back((u32)strtoul(p, &end, 10));
+		p = *end == ',' ? end + 1 : end + strlen(end);
+	}
+	return seconds;
+}
 // Deadcast: with DEADCAST_DUMP_POLYS too, the polygons of the frame after each shot go to
 // <folder>/polys-<N>s.txt (Renderer_if.cpp)
 static const bool perfDumpPolys = std::getenv("DEADCAST_DUMP_POLYS") != nullptr;
@@ -365,19 +379,25 @@ static void perfVblank()
 	fflush(stdout);
 	if (perfDumpRam != nullptr)
 	{
-		static bool dumped;
-		if (!dumped && now - start >= perfDumpRamAt)
+		static const std::vector<u32> seconds = perfDumpRamSeconds();
+		static size_t next;
+		while (next < seconds.size() && now - start >= seconds[next] * 1000000ull)
 		{
-			dumped = true;
-			if (FILE *f = fopen(perfDumpRam, "wb"))
+			const std::string path = seconds.size() == 1 ? std::string(perfDumpRam)
+					: std::string(perfDumpRam) + "-" + std::to_string(seconds[next]) + "s.bin";
+			next++;
+			FILE *f = fopen(path.c_str(), "wb");
+			if (f == nullptr)
 			{
-				for (u32 a = 0; a < RAM_SIZE; a += 4)
-				{
-					u32 v = addrspace::read32(0x0C000000 + a);
-					fwrite(&v, 4, 1, f);
-				}
-				fclose(f);
+				WARN_LOG(COMMON, "DEADCAST_DUMP_RAM: cannot write %s: %s", path.c_str(), strerror(errno));
+				continue;
 			}
+			for (u32 a = 0; a < RAM_SIZE; a += 4)
+			{
+				u32 v = addrspace::read32(0x0C000000 + a);
+				fwrite(&v, 4, 1, f);
+			}
+			fclose(f);
 		}
 	}
 	if (perfShots != nullptr)
