@@ -11,7 +11,10 @@
 #include "input/mouse.h"
 #include "input/gamepad.h"
 #include "hw/sh4/sh4_sched.h"
+#include "hw/sh4/sh4_mem.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -158,6 +161,207 @@ static u32 scriptedPress()
 	return held;
 }
 
+// Deadcast: a test driver for racing games, DEADCAST_DRIVE="line=OFF:COUNT:STRIDE,front=X:Z[+X:Z...],rear=X:Z[+X:Z...]
+// [,ahead=M][,gain=G][,grip=A][,decel=A][,top=V]": the game's own course line, COUNT points (floats x, z) STRIDE bytes apart
+// from RAM offset OFF (a loop), and the car's front and rear as RAM offsets of floats (each the mean of its points). The
+// stick steers at the line AHEAD metres on (angle * GAIN; a negative gain for a game whose x runs the other way); the
+// throttle and brake hold the speed the line's bends allow (GRIP m/s² sideways, DECEL m/s² of braking, TOP m/s at most).
+// Read on every input read, so it drives the game whatever the frame rate; logged every emulated second.
+namespace {
+struct TestDriver
+{
+	bool enabled = false;
+	u32 line = 0, count = 0, stride = 0;
+	std::vector<std::pair<u32, u32>> front, rear;
+	float ahead = 20.f, gain = 2.f, grip = 9.f, decel = 9.f, top = 70.f;
+	int nearest = -1;
+	float lastX = 0.f, lastZ = 0.f, speed = 0.f;
+	u64 lastTime = 0, lastLog = 0;
+	float stick = 0.f, throttle = 0.f, brake = 0.f;
+
+	static float ramFloat(u32 offset) {
+		const u32 v = ReadMem32_nommu(0x8C000000 + (offset & 0xFFFFFC));
+		float f;
+		memcpy(&f, &v, 4);
+		return std::isfinite(f) ? f : 0.f;
+	}
+	static std::vector<std::pair<u32, u32>> parsePoints(const std::string& s) {
+		std::vector<std::pair<u32, u32>> points;
+		for (size_t b = 0; b < s.size();)
+		{
+			size_t plus = s.find('+', b);
+			if (plus == std::string::npos)
+				plus = s.size();
+			const std::string p = s.substr(b, plus - b);
+			const size_t colon = p.find(':');
+			if (colon != std::string::npos)
+				points.emplace_back((u32)strtoul(p.c_str(), nullptr, 0), (u32)strtoul(p.c_str() + colon + 1, nullptr, 0));
+			b = plus + 1;
+		}
+		return points;
+	}
+	void parse(const char *env) {
+		std::string s(env);
+		for (size_t b = 0; b < s.size();)
+		{
+			size_t comma = s.find(',', b);
+			if (comma == std::string::npos)
+				comma = s.size();
+			const std::string item = s.substr(b, comma - b);
+			const size_t eq = item.find('=');
+			const std::string key = item.substr(0, eq);
+			const std::string value = eq == std::string::npos ? "" : item.substr(eq + 1);
+			if (key == "line")
+				sscanf(value.c_str(), "%i:%i:%i", (int *)&line, (int *)&count, (int *)&stride);
+			else if (key == "front")
+				front = parsePoints(value);
+			else if (key == "rear")
+				rear = parsePoints(value);
+			else if (key == "ahead")
+				ahead = (float)atof(value.c_str());
+			else if (key == "gain")
+				gain = (float)atof(value.c_str());
+			else if (key == "grip")
+				grip = (float)atof(value.c_str());
+			else if (key == "decel")
+				decel = (float)atof(value.c_str());
+			else if (key == "top")
+				top = (float)atof(value.c_str());
+			b = comma + 1;
+		}
+		enabled = count >= 3 && stride >= 8 && !front.empty() && !rear.empty();
+		if (enabled)
+			NOTICE_LOG(INPUT, "Deadcast drive: line at %#x, %u points %u bytes apart; ahead %.0f m, gain %.2f, grip %.1f, decel %.1f, top %.0f m/s",
+					line, count, stride, ahead, gain, grip, decel, top);
+		else
+			WARN_LOG(INPUT, "Deadcast drive: DEADCAST_DRIVE=\"%s\" names no line, front and rear: not driving", env);
+	}
+	void mean(const std::vector<std::pair<u32, u32>>& points, float& x, float& z) const {
+		x = z = 0.f;
+		for (const auto& p : points)
+		{
+			x += ramFloat(p.first);
+			z += ramFloat(p.second);
+		}
+		x /= points.size();
+		z /= points.size();
+	}
+	void point(int i, float& x, float& z) const {
+		i = ((i % (int)count) + (int)count) % (int)count;
+		x = ramFloat(line + i * stride);
+		z = ramFloat(line + i * stride + 4);
+	}
+	void update()
+	{
+		float fx, fz, rx, rz;
+		mean(front, fx, fz);
+		mean(rear, rx, rz);
+		const float hx = fx - rx, hz = fz - rz;
+		const float hlen = std::sqrt(hx * hx + hz * hz);
+		const u64 now = sh4_sched_now64();
+		if (hlen < 0.5f || hlen > 10.f)
+		{
+			// no car (yet): its points are not a car's front and rear
+			stick = throttle = brake = 0.f;
+			nearest = -1;
+			return;
+		}
+		if (lastTime != 0 && now > lastTime)
+		{
+			const float dt = (float)(now - lastTime) / SH4_MAIN_CLOCK;
+			if (dt > 0.01f)
+			{
+				const float v = std::sqrt((fx - lastX) * (fx - lastX) + (fz - lastZ) * (fz - lastZ)) / dt;
+				speed = v < 150.f ? speed * 0.5f + v * 0.5f : speed;
+				lastX = fx; lastZ = fz; lastTime = now;
+			}
+		}
+		else
+		{
+			lastX = fx; lastZ = fz; lastTime = now;
+		}
+		// the line's point nearest the front: all of it at first, then around the last one
+		const int from = nearest < 0 ? 0 : nearest - 20;
+		const int to = nearest < 0 ? (int)count : nearest + 20;
+		float best = 1e30f;
+		for (int i = from; i < to; i++)
+		{
+			float px, pz;
+			point(i, px, pz);
+			const float d = (px - fx) * (px - fx) + (pz - fz) * (pz - fz);
+			if (d < best)
+			{
+				best = d;
+				nearest = ((i % (int)count) + (int)count) % (int)count;
+			}
+		}
+		// steer at the line `ahead` metres on (further at speed)
+		const float look = std::max(ahead, speed * 0.9f);
+		float tx = fx, tz = fz;
+		for (int i = nearest; i < nearest + (int)count; i++)
+		{
+			point(i, tx, tz);
+			if ((tx - fx) * (tx - fx) + (tz - fz) * (tz - fz) >= look * look)
+				break;
+		}
+		const float dx = tx - fx, dz = tz - fz;
+		const float angle = std::atan2(hx * dz - hz * dx, hx * dx + hz * dz);
+		stick = std::clamp(angle * gain, -1.f, 1.f);
+		// the speed the bends ahead allow, with the braking to reach each
+		float allowed = top;
+		float dist = 0.f;
+		float px0, pz0, px1, pz1, px2, pz2;
+		point(nearest, px0, pz0);
+		point(nearest + 1, px1, pz1);
+		for (int i = nearest + 2; i < nearest + 2 + 40 && dist < 250.f; i++)
+		{
+			point(i, px2, pz2);
+			const float ax = px1 - px0, az = pz1 - pz0, bx = px2 - px1, bz = pz2 - pz1;
+			const float la = std::sqrt(ax * ax + az * az), lb = std::sqrt(bx * bx + bz * bz);
+			if (la > 0.01f && lb > 0.01f)
+			{
+				const float turn = std::fabs(std::atan2(ax * bz - az * bx, ax * bx + az * bz));
+				const float curvature = turn / (0.5f * (la + lb));
+				if (curvature > 1e-4f)
+				{
+					const float bend = std::sqrt(grip / curvature);
+					allowed = std::min(allowed, std::sqrt(bend * bend + 2.f * decel * dist));
+				}
+			}
+			dist += lb;
+			px0 = px1; pz0 = pz1; px1 = px2; pz1 = pz2;
+		}
+		throttle = speed < allowed ? 1.f : speed < allowed * 1.08f ? 0.3f : 0.f;
+		brake = speed > allowed * 1.08f ? std::clamp((speed - allowed) / 5.f, 0.3f, 1.f) : 0.f;
+		if (now - lastLog >= SH4_MAIN_CLOCK)
+		{
+			lastLog = now;
+			NOTICE_LOG(INPUT, "Deadcast drive: point %d, %.1f m off it, %.0f km/h (allowed %.0f), angle %.1f deg, stick %.2f, throttle %.1f, brake %.1f",
+					nearest, std::sqrt(best), speed * 3.6f, allowed * 3.6f, angle * 57.2958f, stick, throttle, brake);
+		}
+	}
+};
+TestDriver testDriver;
+
+void testDrive(PlainJoystickState* pjs)
+{
+	static bool parsed;
+	if (!parsed)
+	{
+		parsed = true;
+		const char *env = getenv("DEADCAST_DRIVE");
+		if (env != nullptr)
+			testDriver.parse(env);
+	}
+	if (!testDriver.enabled)
+		return;
+	testDriver.update();
+	pjs->joy[PJAI_X1] = (u8)std::clamp(128.f + testDriver.stick * 127.f, 0.f, 255.f);
+	pjs->trigger[PJTI_R] = (u8)std::clamp(testDriver.throttle * 255.f, 0.f, 255.f);
+	pjs->trigger[PJTI_L] = (u8)std::clamp(testDriver.brake * 255.f, 0.f, 255.f);
+}
+}
+
 void MapleConfigMap::GetInput(PlainJoystickState* pjs)
 {
 	const MapleInputState& inputState = mapleInputState[playerNum()];
@@ -185,6 +389,7 @@ void MapleConfigMap::GetInput(PlainJoystickState* pjs)
 				pjs->trigger[PJTI_R] = (u8)std::clamp(scriptedTrigger[0] * 255.f, 0.f, 255.f);
 			if (scriptedTrigger[1] != 0.f)
 				pjs->trigger[PJTI_L] = (u8)std::clamp(scriptedTrigger[1] * 255.f, 0.f, 255.f);
+			testDrive(pjs);
 		}
 	}
 	else if (settings.platform.isAtomiswave())
