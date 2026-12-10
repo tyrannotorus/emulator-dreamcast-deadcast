@@ -41,7 +41,7 @@ if [ "$(cat "$SRC/.deadcast-stamp" 2>/dev/null)" != "$STAMP" ]; then
     patch -s -d "$SRC" -p1 --forward < shell/h700/malisx2.patch || { echo "h700: shell/h700/malisx2.patch does not apply to malisx2 $(git -C core/deps/malisx2 rev-parse --short HEAD)"; rm -rf "$SRC"; exit 2; }
     echo "$STAMP" > "$SRC/.deadcast-stamp"
 fi
-printf "[constants]\ntoolchain = '%s'\ncompat = '%s'\n" "$TC" "$PWD/shell/h700/glibc-compat.h" > "$O/toolchain.ini"
+printf "[constants]\ntoolchain = '%s'\ncompat = '%s'\nroot = '%s'\n" "$TC" "$PWD/shell/h700/glibc-compat.h" "$PWD" > "$O/toolchain.ini"
 if [ ! -f "$B/build.ninja" ]; then
     meson setup "$B" "$SRC" --cross-file "$O/toolchain.ini" --cross-file shell/h700/nextui-aarch64.ini \
         --buildtype=release -Db_ndebug=true -Dpoly=disabled > "$O/malisx2.configure.log" 2>&1 ||
