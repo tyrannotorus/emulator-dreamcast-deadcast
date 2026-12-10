@@ -7,8 +7,11 @@
 // The game is stopped while it is open; everything runs on the render thread, where SDL input is read too.
 #pragma once
 #include "types.h"
+#include "ui.h"
 
+#include <functional>
 #include <string>
+#include <vector>
 
 namespace deadcast::menu
 {
@@ -23,7 +26,10 @@ bool open();
 // The menu of a paused two-player session (deadcast/netplay.h): Continue, Leave two-player game, Quit,
 // why it is paused on top. The emulator is not stopped (the session waits); Continue there closes it here.
 bool openSession();
-// In a recomp module's host, whose menu is open with no emulator: Controls, with the pad open for the page's time.
+// In a recomp module's host, whose menu is open with no emulator: Options' own rows with the emulator picked
+// (deadui::recomp::runChosen), controls opening Controls; Local Multiplayer starts the game again in the emulator
+std::vector<deadui::ui::Item> hostedPages(std::function<void()> controls);
+// there: Controls, with the pad open for the page's time
 void openHostedControls();
 
 bool isOpen();

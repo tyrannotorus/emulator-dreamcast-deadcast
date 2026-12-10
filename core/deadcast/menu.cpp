@@ -604,6 +604,15 @@ void drawPreview(int ox)
 	}
 }
 
+// Options' own rows, under the settings pages: Controls, and Local Multiplayer (greyed on an H700 handheld for now:
+// the link is the Brick's). multiplayer: its page, or in a module's host the game started again in the emulator
+std::vector<Item> ownPages(std::function<void()> controls, std::function<void()> multiplayer)
+{
+	Item localMultiplayer = entry("Local Multiplayer", "Two players on two Bricks.", std::move(multiplayer));
+	localMultiplayer.available = [] { return !device::h700(); };
+	return { entry("Controls", "", std::move(controls)), std::move(localMultiplayer) };
+}
+
 // the main page's Save and Load, on the slot picked with Left/Right, its saved state beside them
 ui::Host host()
 {
@@ -642,8 +651,7 @@ ui::Host host()
 					o.number->saveDefault();
 			}
 		};
-	host.controls = [] { ui::push(bindingsScreen()); };
-	host.localMultiplayer = [] { ui::push(localMultiplayerScreen()); };
+	host.pages = ownPages([] { ui::push(bindingsScreen()); }, [] { ui::push(localMultiplayerScreen()); });
 	return host;
 }
 
@@ -868,6 +876,11 @@ bool openSession()
 		return true;
 	st.shownPause = netplay::pauseState();
 	return openWith(sessionScreen());
+}
+
+std::vector<Item> hostedPages(std::function<void()> controls)
+{
+	return ownPages(std::move(controls), ui::askCoreRestart);
 }
 
 void openHostedControls()
