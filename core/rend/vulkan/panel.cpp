@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -313,17 +314,37 @@ void Panel::matchBrickRate(volatile u32 *regs)
 
 void Panel::matchH700Rate(volatile u32 *regs)
 {
-	// fb0's timing is the panel's own; its pixel clock to the kHz (fb0 gives the dot's length in picoseconds)
+	// fb0's timing is the panel's own, but not always its pixel clock: an RG SP's says 26 MHz (59.156 Hz) and runs at
+	// 59.57 Hz. The clock from the rate measured: pans to the page on the screen, each waiting for a vblank (24 of them,
+	// 0.4 s; FBIO_WAITFORVSYNC returns at once here).
 	const u32 dots = var.xres + var.left_margin + var.right_margin + var.hsync_len;
 	const u32 lines = var.yres + var.upper_margin + var.lower_margin + var.vsync_len;
-	const double clock = var.pixclock != 0 ? std::round(1e9 / var.pixclock) * 1000.0 : 0.0;
-	if (clock == 0.0)
+	double measured = 0.0;
 	{
-		WARN_LOG(RENDERER, "Panel: fb0 gives no pixel clock: the panel's rate left as it is");
+		fb_var_screeninfo v = mode;
+		v.xoffset = 0;
+		v.yoffset = var.yoffset;
+		constexpr int Frames = 24;
+		bool ok = ioctl(fd, FBIOPAN_DISPLAY, &v) == 0;
+		const auto start = std::chrono::steady_clock::now();
+		for (int i = 0; ok && i < Frames; i++)
+			ok = ioctl(fd, FBIOPAN_DISPLAY, &v) == 0;
+		const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+		if (ok && seconds > 0)
+			measured = Frames / seconds;
+	}
+	if (measured < 30.0 || measured > 120.0)
+	{
+		WARN_LOG(RENDERER, "Panel: its rate not measured (%.2f Hz): left as it is", measured);
 		return;
 	}
+	// the rate measured is the panel's at the timing it has now: fb0's, or a run's left unrestored
+	refresh = (float)measured;
+	const u32 nowDots = ((regs[TconLineReg / 4] >> 16) & 0x1fff) + 1, nowLines = ((regs[TconFrameReg / 4] >> 16) & 0x1fff) / 2;
+	const double clock = measured * (nowDots != 0 ? nowDots : dots) * (nowLines != 0 ? nowLines : lines);
 	// the dots a line only, by a quarter of the front porch at most and 1% of the line: an RG SP's panel showed no picture
-	// with 9 lines fewer a frame (536 to 527, from 59.16 Hz). Left as it is unless that reaches the game's rate.
+	// at 823 x 527 (60.37 Hz, from a clock taken from fb0), and a steady one at 815 x 536 (59.935 Hz, 5 dots fewer a line).
+	// Left as it is unless that comes within 0.05 Hz of the game's rate.
 	const u32 bestLines = lines;
 	u32 bestDots = dots;
 	double bestOff = std::abs(clock / ((double)dots * lines) - GameRate);
@@ -337,10 +358,10 @@ void Panel::matchH700Rate(volatile u32 *regs)
 			bestDots = dots + d;
 		}
 	}
-	if (bestOff > 0.01)
+	if (bestOff > 0.05)
 	{
-		NOTICE_LOG(RENDERER, "Panel: %u x %u dots at %.0f kHz, %.3f Hz, left as it is: the game's %.3f Hz is out of reach",
-				dots, lines, clock / 1000.0, clock / ((double)dots * lines), GameRate);
+		NOTICE_LOG(RENDERER, "Panel: %u x %u dots, %.3f Hz measured, left as it is: the game's %.3f Hz is out of reach",
+				dots, lines, measured, GameRate);
 		return;
 	}
 
@@ -381,8 +402,8 @@ void Panel::matchH700Rate(volatile u32 *regs)
 		}
 	}
 	refresh = (float)(clock / ((double)bestDots * bestLines));
-	NOTICE_LOG(RENDERER, "Panel: %u x %u dots a frame (fb0's %u x %u) at %.0f kHz: %.4f Hz, the game's %.4f Hz",
-			bestDots, bestLines, dots, lines, clock / 1000.0, clock / ((double)bestDots * bestLines), GameRate);
+	NOTICE_LOG(RENDERER, "Panel: %u x %u dots a frame (fb0's %u x %u, %.3f Hz measured, %.0f kHz): %.4f Hz, the game's %.4f Hz",
+			bestDots, bestLines, dots, lines, measured, clock / 1000.0, clock / ((double)bestDots * bestLines), GameRate);
 }
 
 void Panel::restoreRate()
