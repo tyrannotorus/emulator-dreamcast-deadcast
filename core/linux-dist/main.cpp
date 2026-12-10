@@ -277,11 +277,11 @@ int main(int argc, char* argv[])
 	if (const std::string driver = deadcast::device::vulkanDriver(); !driver.empty())
 		setenv("DEADCAST_VULKAN_DRIVER", driver.c_str(), 1);
 	if (argc > 1)
-		deadui::recomp::runChosen(argv[1], [] {
+		deadui::recomp::runChosen(argv[1], deadcast::menu::hostedPages([] {
 			static const bool once = (setDirectories(), true);
 			(void)once;
 			deadcast::menu::openHostedControls();
-		});
+		}));
 #if defined(USE_BREAKPAD)
 	google_breakpad::MinidumpDescriptor descriptor("/tmp");
 	google_breakpad::ExceptionHandler eh(descriptor, nullptr, dumpCallback, nullptr, true, -1);
