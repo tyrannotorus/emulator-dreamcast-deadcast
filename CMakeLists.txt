@@ -79,13 +79,18 @@ target_link_libraries(${PROJECT_NAME} PRIVATE SDL2::SDL2)
 target_compile_definitions(${PROJECT_NAME} PRIVATE USE_SDL USE_SDL_AUDIO)
 add_subdirectory(core/sdl)
 
-# curl: its headers only; the library is opened at run time (core/deadcast/curl.cpp), being on the Brick
-# but not on the H700 handhelds. CURL::libcurl stands for the headers in DeadUI's build too.
-if(NOT CURL_INCLUDE_DIR)
-	message(FATAL_ERROR "CURL_INCLUDE_DIR: the folder with curl/curl.h")
+# curl over Mbed TLS, for downloads (the Recomp Store): static, built by shell/brick/build.sh from core/deps/curl
+# and core/deps/mbedtls into DEADCAST_NET_PREFIX, the same on every device. CURL::libcurl stands for them in
+# DeadUI's build too.
+if(NOT DEADCAST_NET_PREFIX)
+	message(FATAL_ERROR "DEADCAST_NET_PREFIX: where shell/brick/build.sh installed curl and Mbed TLS")
 endif()
-add_library(CURL::libcurl INTERFACE IMPORTED)
-set_target_properties(CURL::libcurl PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${CURL_INCLUDE_DIR}")
+add_library(CURL::libcurl STATIC IMPORTED)
+set_target_properties(CURL::libcurl PROPERTIES
+	IMPORTED_LOCATION "${DEADCAST_NET_PREFIX}/lib/libcurl.a"
+	INTERFACE_INCLUDE_DIRECTORIES "${DEADCAST_NET_PREFIX}/include"
+	INTERFACE_COMPILE_DEFINITIONS CURL_STATICLIB
+	INTERFACE_LINK_LIBRARIES "${DEADCAST_NET_PREFIX}/lib/libmbedtls.a;${DEADCAST_NET_PREFIX}/lib/libmbedx509.a;${DEADCAST_NET_PREFIX}/lib/libtfpsacrypto.a;Threads::Threads")
 target_link_libraries(${PROJECT_NAME} PRIVATE CURL::libcurl)
 
 find_package(ZLIB REQUIRED)

@@ -23,6 +23,12 @@ cp core/deps/mesa/docs/license.rst "$PAK/licenses/mesa-license.rst"
 # the menu's font, in the binary
 cp ui/fonts/NotoSans-OFL.txt "$PAK/licenses/NotoSans-OFL-1.1.txt"
 cp ui/LICENSE "$PAK/licenses/deadui-MIT.txt"
+# downloads, in the binary: curl (its inet_ntop/inet_pton are ISC) over Mbed TLS and TF-PSA-Crypto (Apache-2.0 OR
+# GPL-2.0-or-later; their Apache-2.0-only Everest driver is not built)
+cp core/deps/curl/COPYING "$PAK/licenses/curl.txt"
+cp core/deps/curl/LICENSES/ISC.txt "$PAK/licenses/curl-ISC.txt"
+cp core/deps/mbedtls/LICENSE "$PAK/licenses/mbedtls-Apache-2.0-or-GPL-2.0-or-later.txt"
+cp core/deps/mbedtls/tf-psa-crypto/LICENSE "$PAK/licenses/tf-psa-crypto-Apache-2.0-or-GPL-2.0-or-later.txt"
 echo "package: $PAK ($(du -sh "$PAK" | cut -f1))"
 # the release's file (pak.json release_filename): the pak's contents at the zip's root, as the Pak Store
 # unpacks it into Emus/<platform>/DC-DEADCAST.pak/ (tg5040 or h700), in a fixed order

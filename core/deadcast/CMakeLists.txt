@@ -1,7 +1,6 @@
 target_sources(${PROJECT_NAME} PRIVATE
         codecache.cpp
         codecache.h
-        curl.cpp
         device.cpp
         device.h
         link.cpp
