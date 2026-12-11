@@ -10,8 +10,12 @@ A Sega Dreamcast emulator targeting optimal performance on the Trimui Brick/Hamm
 - USB-C / Bluetooth device-to-device co-op play.
 - In-app Recomp store for game mods
 
-# Supported Devices
+# Installation Instructions Devices
 ## Trimui Brick/Hammer
+1. Install Deadcast via the [NextUI](https://github.com/LoveRetro/NextUI) [Pak Store](https://github.com/LoveRetro/nextui-pak-store).
+2. Put Dreamcast roms in a `/Roms/Dreamcast (DC-DEADCAST)/` folder on your SD Card.
+3. Put the Dreamcast BIOS (`dc_boot.bin`) in the `/Emus/tg5040/DC-DEADCAST.pak/bios/` folder on your SD Card.
+## Anbernic Devices (H700 Chipsets)
 1. Install Deadcast via the [NextUI](https://github.com/LoveRetro/NextUI) [Pak Store](https://github.com/LoveRetro/nextui-pak-store).
 2. Put Dreamcast roms in a `/Roms/Dreamcast (DC-DEADCAST)/` folder on your SD Card.
 3. Put the Dreamcast BIOS (`dc_boot.bin`) in the `/Emus/tg5040/DC-DEADCAST.pak/bios/` folder on your SD Card.
