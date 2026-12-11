@@ -37,7 +37,10 @@ struct Api
 	CURLcode (*mime_type)(curl_mimepart *, const char *);
 };
 
-// nullptr without the library or one of its functions (logged once)
+// nullptr without the library or one of the functions downloads use (logged once). The curl_mime_* functions
+// (libcurl 7.56 on) only post a form, which nothing in Deadcast does (Flycast's crash upload, SENTRY_UPLOAD, is
+// not built): without them the rest works, and a call to one fails saying so. The Brick's libcurl is 7.54.1:
+// requiring them stopped every download there in 1.3.0.
 const Api *api()
 {
 	static Api a;
@@ -69,16 +72,32 @@ const Api *api()
 		get(a.easy_strerror, "curl_easy_strerror");
 		get(a.slist_append, "curl_slist_append");
 		get(a.slist_free_all, "curl_slist_free_all");
-		get(a.mime_init, "curl_mime_init");
-		get(a.mime_free, "curl_mime_free");
-		get(a.mime_addpart, "curl_mime_addpart");
-		get(a.mime_name, "curl_mime_name");
-		get(a.mime_data, "curl_mime_data");
-		get(a.mime_filedata, "curl_mime_filedata");
-		get(a.mime_type, "curl_mime_type");
 		ok = all;
+		// optional: nullptr if the library has none
+		const auto optional = [&](auto& fn, const char *name) {
+			fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(dlsym(lib, name));
+		};
+		optional(a.mime_init, "curl_mime_init");
+		optional(a.mime_free, "curl_mime_free");
+		optional(a.mime_addpart, "curl_mime_addpart");
+		optional(a.mime_name, "curl_mime_name");
+		optional(a.mime_data, "curl_mime_data");
+		optional(a.mime_filedata, "curl_mime_filedata");
+		optional(a.mime_type, "curl_mime_type");
 	});
 	return ok ? &a : nullptr;
+}
+
+// a curl_mime_* function, or nullptr (said in the log) when the library has none (older than 7.56)
+template<typename Fn>
+Fn mimeFunction(Fn Api::*member, const char *name)
+{
+	const Api *a = api();
+	if (a == nullptr)
+		return nullptr;
+	if (a->*member == nullptr)
+		ERROR_LOG(NETWORK, "libcurl: no %s (libcurl older than 7.56): a form cannot be posted", name);
+	return a->*member;
 }
 
 }
@@ -163,44 +182,43 @@ void curl_slist_free_all(curl_slist *list)
 
 curl_mime *curl_mime_init(CURL *curl)
 {
-	const Api *a = api();
-	return a != nullptr ? a->mime_init(curl) : nullptr;
+	const auto fn = mimeFunction(&Api::mime_init, "curl_mime_init");
+	return fn != nullptr ? fn(curl) : nullptr;
 }
 
 void curl_mime_free(curl_mime *mime)
 {
-	if (const Api *a = api())
-		a->mime_free(mime);
+	if (const auto fn = mimeFunction(&Api::mime_free, "curl_mime_free"))
+		fn(mime);
 }
 
 curl_mimepart *curl_mime_addpart(curl_mime *mime)
 {
-	const Api *a = api();
-	return a != nullptr ? a->mime_addpart(mime) : nullptr;
+	const auto fn = mimeFunction(&Api::mime_addpart, "curl_mime_addpart");
+	return fn != nullptr ? fn(mime) : nullptr;
 }
 
 CURLcode curl_mime_name(curl_mimepart *part, const char *name)
 {
-	const Api *a = api();
-	return a != nullptr ? a->mime_name(part, name) : CURLE_FAILED_INIT;
+	const auto fn = mimeFunction(&Api::mime_name, "curl_mime_name");
+	return fn != nullptr ? fn(part, name) : CURLE_NOT_BUILT_IN;
 }
 
 CURLcode curl_mime_data(curl_mimepart *part, const char *data, size_t size)
 {
-	const Api *a = api();
-	return a != nullptr ? a->mime_data(part, data, size) : CURLE_FAILED_INIT;
+	const auto fn = mimeFunction(&Api::mime_data, "curl_mime_data");
+	return fn != nullptr ? fn(part, data, size) : CURLE_NOT_BUILT_IN;
 }
 
 CURLcode curl_mime_filedata(curl_mimepart *part, const char *file)
 {
-	const Api *a = api();
-	return a != nullptr ? a->mime_filedata(part, file) : CURLE_FAILED_INIT;
+	const auto fn = mimeFunction(&Api::mime_filedata, "curl_mime_filedata");
+	return fn != nullptr ? fn(part, file) : CURLE_NOT_BUILT_IN;
 }
 
 CURLcode curl_mime_type(curl_mimepart *part, const char *type)
 {
-	const Api *a = api();
-	return a != nullptr ? a->mime_type(part, type) : CURLE_FAILED_INIT;
+	const auto fn = mimeFunction(&Api::mime_type, "curl_mime_type");
+	return fn != nullptr ? fn(part, type) : CURLE_NOT_BUILT_IN;
 }
-
 }
