@@ -22,6 +22,8 @@ A Sega Dreamcast emulator targeting optimal performance on the Trimui Brick/Hamm
 - [Flycastrophe](https://github.com/Helaas/Flycastrophe): a Flycast core built on Deadcast's speed changes, whose own improvements were shared back.
 - [dreamcomp](https://github.com/cherryduck/dreamcomp): the Dreamcast recompiler the recomp engine builds on.
 - [Rez Recompiled](https://github.com/tyrannotorus/recomp-dreamcast-rez): the port the Rez recomp module comes from.
+- [malisx2](https://github.com/bmdhacks/malisx2): the Vulkan driver on the H700 handhelds, made for [ARMSX2](https://github.com/ARMSX2/ARMSX2).
+- [Mesa](https://mesa3d.org), through [armsx2-turnip](https://github.com/bmdhacks/armsx2-turnip): the shader compiler and Vulkan runtime malisx2 is built on.
 
 ---
 
