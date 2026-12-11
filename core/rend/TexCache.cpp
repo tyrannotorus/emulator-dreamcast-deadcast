@@ -21,8 +21,10 @@
 #include "hw/mem/addrspace.h"
 #include "hw/pvr/spg.h"
 
+#include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <cstdlib>
 #include <xxhash.h>
 
@@ -451,12 +453,12 @@ BaseTextureCacheData::BaseTextureCacheData(TSP tsp, TCW tcw, int area)
 	}
 }
 
-// Deadcast: all the texture's data in VRAM (its VQ codebook and every mipmap level), its format, and its
-// palette unless the GPU applies it
-u64 BaseTextureCacheData::dataHash()
+// Deadcast: all the texture's data (its VQ codebook and every mipmap level), its format, and its palette unless
+// the GPU applies it. data: the texture's VRAM from startAddress on, as Update copied it
+u64 BaseTextureCacheData::dataHash(const u8 *data)
 {
 	const u32 end = mmStartAddress + size;
-	u64 hash = end > startAddress && end <= VRAM_SIZE ? XXH3_64bits(&vram[startAddress], end - startAddress) : 0;
+	u64 hash = end > startAddress && end <= VRAM_SIZE ? XXH3_64bits(data, end - startAddress) : 0;
 	hash ^= ((u64)tcw.full << 32) ^ tsp.full;
 	if (IsPaletted() && !gpuPalette)
 		hash ^= (u64)palette_hash * 0x9E3779B97F4A7C15ull;
@@ -502,26 +504,83 @@ void BaseTextureCacheData::ComputeHash()
 	}
 }
 
-// Deadcast perf: whether a texture's new data is data it had in the last 600 frames (the hash includes its
-// address), not at its last upload. DEADCAST_TEXLOG=1 prints each update.
+// Deadcast perf: whether a texture's new data is data it had in the last 300 to 600 frames (the hash includes
+// its address), not at its last upload: the perf line's "seen before" (DEADCAST_PERF). DEADCAST_TEXLOG=1 prints
+// each update. Nothing done otherwise. The hashes are kept in two sets, this 300 frames' and the 300 before,
+// the older dropped whole every 300 frames: one map pruned by a walk over all of it once it held 20,000
+// hashes younger than 600 frames walked it at every update once a game uploaded more new data than that (MVC2:
+// ~2,000 tiles a second), slower each frame, and rendered frames count the age: down to 4 fps, never back.
 void BaseTextureCacheData::noteTextureData(u64 hash, u32 bytes)
 {
 	static const bool log = [] { const char *e = std::getenv("DEADCAST_TEXLOG"); return e != nullptr && *e == '1'; }();
+	static const bool counted = log || std::getenv("DEADCAST_PERF") != nullptr;
+	if (!counted)
+		return;
 	static std::mutex mutex;
-	static std::unordered_map<u64, u32> seen;	// data hash -> the frame it was last uploaded at
+	static std::unordered_set<u64> recent, older;
+	static u32 recentSince = FrameCount;
 	std::lock_guard<std::mutex> lock(mutex);
-	auto it = seen.find(hash);
-	const bool again = it != seen.end() && FrameCount - it->second < 600;
+	if (FrameCount - recentSince >= 300)	// a state load restarts FrameCount: a new set at once
+	{
+		older.swap(recent);
+		recent.clear();
+		recentSince = FrameCount;
+	}
+	const bool again = recent.count(hash) != 0 || older.count(hash) != 0;
 	if (again)
 		perfTextureRecurring();
-	seen[hash] = FrameCount;
-	if (seen.size() > 20000)
-		for (auto i = seen.begin(); i != seen.end(); )
-			i = FrameCount - i->second >= 600 ? seen.erase(i) : std::next(i);
+	recent.insert(hash);
 	if (log)
 		printf("Deadcast texlog %u addr %06x %ux%u fmt %u vq %u mip %u pal %u size %u hash %016llx %s\n", FrameCount,
 				startAddress, width, height, (u32)tcw.PixelFmt, (u32)tcw.VQ_Comp, (u32)tcw.MipMapped,
 				IsPaletted() ? 1u : 0u, bytes, (unsigned long long)hash, again ? "again" : "new");
+}
+
+// Deadcast: a texture's VRAM data copied at one moment (Update), its hash, decode and upload made from the copy.
+// Buffers up to 256 KB are reused; the upload worker's go back once it has decoded them.
+namespace
+{
+std::mutex snapshotMutex;
+std::vector<std::vector<u8>> snapshotBuffers;
+
+struct SnapshotReturn
+{
+	void operator()(std::vector<u8> *buffer) const
+	{
+		{
+			std::lock_guard<std::mutex> lock(snapshotMutex);
+			if (buffer->capacity() <= 256 * 1024 && snapshotBuffers.size() < 16)
+				snapshotBuffers.push_back(std::move(*buffer));
+		}
+		delete buffer;
+	}
+};
+
+using TexSnapshot = std::shared_ptr<std::vector<u8>>;
+
+// VRAM from start to end, as the decoders read it: an end past VRAM goes on from its start, as its mirror does
+TexSnapshot texSnapshot(u32 start, u32 end)
+{
+	std::vector<u8> *buffer;
+	{
+		std::lock_guard<std::mutex> lock(snapshotMutex);
+		if (snapshotBuffers.empty())
+			buffer = new std::vector<u8>();
+		else
+		{
+			buffer = new std::vector<u8>(std::move(snapshotBuffers.back()));
+			snapshotBuffers.pop_back();
+		}
+	}
+	const u32 len = end - start;
+	if (buffer->size() < len)
+		buffer->resize(len);
+	const u32 inVram = std::min(end, (u32)VRAM_SIZE) - start;
+	memcpy(buffer->data(), &vram[start], inVram);
+	if (inVram < len)
+		memcpy(buffer->data() + inVram, &vram[0], len - inVram);
+	return TexSnapshot(buffer, SnapshotReturn());
+}
 }
 
 bool BaseTextureCacheData::Update()
@@ -564,9 +623,6 @@ bool BaseTextureCacheData::Update()
 		}
 	}
 
-	if (tcw.VQ_Comp)
-		::vq_codebook = &vram[startAddress];
-
 	//texture conversion work
 	u32 stride = width;
 
@@ -598,13 +654,27 @@ bool BaseTextureCacheData::Update()
 			return false;
 		}
 	}
+	// Deadcast: protected first, then its data copied once, and the copy hashed, decoded and uploaded. A write from
+	// here on marks it dirty again, and the GPU gets the very data its hash describes. Hashed then decoded from VRAM
+	// itself (the upload worker's decode comes later still), a write between the two left the GPU with other data
+	// than the hash said, and an update back to the hashed data was then skipped: MVC2's fighters kept wrong tiles.
+	protectVRam();
+	u32 readEnd = mmStartAddress + size;
+	if (tcw.ScanOrder && tex->PL32 != nullptr)	// planar: the decoder reads rows of the current stride
+		readEnd = std::max(readEnd, mmStartAddress + (tcw.VQ_Comp ? stride * heightLimit / 4 : stride * heightLimit * tex->bpp / 8));
+	const TexSnapshot snap = texSnapshot(startAddress, readEnd);
+	const u8 *const snapBase = snap->data();
+	// the copy's address of a VRAM address of the texture
+	auto snapAt = [snapBase, this](u32 vramAddress) { return (u8 *)snapBase + (vramAddress - startAddress); };
+	if (tcw.VQ_Comp)
+		::vq_codebook = snapBase;
+
 	// Deadcast: written to, but with the same data as at its last upload: the GPU texture is still valid
-	const u64 newDataHash = dataHash();
+	const u64 newDataHash = dataHash(snapBase);
 	if (Updates > 1 && newDataHash == uploadedHash && !custom_texture.enabled())
 	{
 		tex_type = uploadedType;
 		gpuPalette = uploadedGpuPalette;
-		protectVRam();
 		size = originalSize;
 		return true;
 	}
@@ -670,10 +740,9 @@ bool BaseTextureCacheData::Update()
 		std::function<void(const u8 *)> write;
 		if (UploadToGPUBegin(width, height, IsMipmapped(), mipmapped, write))
 		{
-			//lock the texture to detect changes in it
-			protectVRam();
-			// what the decode reads, taken now (::vq_codebook and ::palette_index are the worker's own)
-			const u8 *codebook = tcw.VQ_Comp ? &vram[startAddress] : nullptr;
+			// what the decode reads, taken now (::vq_codebook and ::palette_index are the worker's own): the data
+			// from the copy, kept alive by the job
+			const u8 *codebook = tcw.VQ_Comp ? snapBase : nullptr;
 			const u32 paletteIndex = ::palette_index;
 			const TexConvFP32 conv32 = texconv32;
 			const TexConvFP8 conv8 = texconv8;
@@ -685,6 +754,8 @@ bool BaseTextureCacheData::Update()
 			deadcast::upload::run([=]() {
 				::vq_codebook = codebook;
 				::palette_index = paletteIndex;
+				// the copy's address of a VRAM address of the texture
+				auto at = [snap, start](u32 vramAddress) { return snap->data() + (vramAddress - start); };
 				if (deferredBits == 32)
 				{
 					PixelBuffer<u32> pb32;
@@ -705,7 +776,7 @@ bool BaseTextureCacheData::Update()
 									if (yuv)
 										// Use higher LoD mipmap
 										vram_addr = start + VQMipPoint[1];
-									conv32(&pb0, &vram[vram_addr], 2, 2);
+									conv32(&pb0, at(vram_addr), 2, 2);
 									*pb32.data() = *pb0.data(1, 1);
 									continue;
 								}
@@ -714,16 +785,16 @@ bool BaseTextureCacheData::Update()
 								vram_addr = start + OtherMipPoint[i] * bpp / 8;
 							if (yuv && i == 0)
 								// Special case for YUV at 1x1 LoD
-								yuvLod0(&pb32, &vram[vram_addr], 1, 1);
+								yuvLod0(&pb32, at(vram_addr), 1, 1);
 							else
-								conv32(&pb32, &vram[vram_addr], 1 << i, 1 << i);
+								conv32(&pb32, at(vram_addr), 1 << i, 1 << i);
 						}
 						pb32.set_mipmap(0);
 					}
 					else
 					{
 						pb32.init(w, h);
-						conv32(&pb32, (u8*)&vram[mmStart], rowStride, rows);
+						conv32(&pb32, at(mmStart), rowStride, rows);
 					}
 					write((const u8 *)pb32.data());
 				}
@@ -736,14 +807,14 @@ bool BaseTextureCacheData::Update()
 						for (u32 i = 0; i <= levels; i++)
 						{
 							pb8.set_mipmap(i);
-							conv8(&pb8, &vram[start + OtherMipPoint[i] * bpp / 8], 1 << i, 1 << i);
+							conv8(&pb8, at(start + OtherMipPoint[i] * bpp / 8), 1 << i, 1 << i);
 						}
 						pb8.set_mipmap(0);
 					}
 					else
 					{
 						pb8.init(w, h);
-						conv8(&pb8, &vram[mmStart], rowStride, h);
+						conv8(&pb8, at(mmStart), rowStride, h);
 					}
 					write((const u8 *)pb8.data());
 				}
@@ -764,21 +835,21 @@ bool BaseTextureCacheData::Update()
 								{
 									PixelBuffer<u16> pb0;
 									pb0.init(2, 2 ,false);
-									conv16(&pb0, (u8*)&vram[vram_addr], 2, 2);
+									conv16(&pb0, at(vram_addr), 2, 2);
 									*pb16.data() = *pb0.data(1, 1);
 									continue;
 								}
 							}
 							else
 								vram_addr = start + OtherMipPoint[i] * bpp / 8;
-							conv16(&pb16, (u8*)&vram[vram_addr], 1 << i, 1 << i);
+							conv16(&pb16, at(vram_addr), 1 << i, 1 << i);
 						}
 						pb16.set_mipmap(0);
 					}
 					else
 					{
 						pb16.init(w, h);
-						conv16(&pb16, (u8*)&vram[mmStart], rowStride, rows);
+						conv16(&pb16, at(mmStart), rowStride, rows);
 					}
 					write((const u8 *)pb16.data());
 				}
@@ -820,7 +891,7 @@ bool BaseTextureCacheData::Update()
 						if (tcw.PixelFmt == PixelYUV)
 							// Use higher LoD mipmap
 							vram_addr = startAddress + VQMipPoint[1];
-						texconv32(&pb0, &vram[vram_addr], 2, 2);
+						texconv32(&pb0, snapAt(vram_addr), 2, 2);
 						*pb32.data() = *pb0.data(1, 1);
 						continue;
 					}
@@ -829,16 +900,16 @@ bool BaseTextureCacheData::Update()
 					vram_addr = startAddress + OtherMipPoint[i] * tex->bpp / 8;
 				if (tcw.PixelFmt == PixelYUV && i == 0)
 					// Special case for YUV at 1x1 LoD
-					pvrTexInfo[Pixel565].TW32(&pb32, &vram[vram_addr], 1, 1);
+					pvrTexInfo[Pixel565].TW32(&pb32, snapAt(vram_addr), 1, 1);
 				else
-					texconv32(&pb32, &vram[vram_addr], 1 << i, 1 << i);
+					texconv32(&pb32, snapAt(vram_addr), 1 << i, 1 << i);
 			}
 			pb32.set_mipmap(0);
 		}
 		else
 		{
 			pb32.init(width, height);
-			texconv32(&pb32, (u8*)&vram[mmStartAddress], stride, heightLimit);
+			texconv32(&pb32, snapAt(mmStartAddress), stride, heightLimit);
 
 			// xBRZ scaling
 			if (textureUpscaling)
@@ -870,14 +941,14 @@ bool BaseTextureCacheData::Update()
 			{
 				pb8.set_mipmap(i);
 				u32 vram_addr = startAddress + OtherMipPoint[i] * tex->bpp / 8;
-				texconv8(&pb8, &vram[vram_addr], 1 << i, 1 << i);
+				texconv8(&pb8, snapAt(vram_addr), 1 << i, 1 << i);
 			}
 			pb8.set_mipmap(0);
 		}
 		else
 		{
 			pb8.init(width, height);
-			texconv8(&pb8, &vram[mmStartAddress], stride, height);
+			texconv8(&pb8, snapAt(mmStartAddress), stride, height);
 		}
 		temp_tex_buffer = pb8.data();
 	}
@@ -897,21 +968,21 @@ bool BaseTextureCacheData::Update()
 					{
 						PixelBuffer<u16> pb0;
 						pb0.init(2, 2 ,false);
-						texconv(&pb0, (u8*)&vram[vram_addr], 2, 2);
+						texconv(&pb0, snapAt(vram_addr), 2, 2);
 						*pb16.data() = *pb0.data(1, 1);
 						continue;
 					}
 				}
 				else
 					vram_addr = startAddress + OtherMipPoint[i] * tex->bpp / 8;
-				texconv(&pb16, (u8*)&vram[vram_addr], 1 << i, 1 << i);
+				texconv(&pb16, snapAt(vram_addr), 1 << i, 1 << i);
 			}
 			pb16.set_mipmap(0);
 		}
 		else
 		{
 			pb16.init(width, height);
-			texconv(&pb16, (u8*)&vram[mmStartAddress], stride, heightLimit);
+			texconv(&pb16, snapAt(mmStartAddress), stride, heightLimit);
 		}
 		temp_tex_buffer = pb16.data();
 	}

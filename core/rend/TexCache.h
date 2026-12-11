@@ -110,7 +110,7 @@ public:
 	//used for palette updates
 	u32 palette_hash;			// Palette hash at time of last update
 	u32 texture_hash;			// xxhash of texture data, used for custom textures
-	// Deadcast: dataHash() at its last upload, and what it was uploaded as
+	// Deadcast: dataHash() of the data it last uploaded, and what it was uploaded as
 	u64 uploadedHash = 0;
 	// Deadcast: the upload worker's epoch when this texture's decode was last queued (deadcast/uploadworker.h)
 	u64 uploadQueued = ~0ull;
@@ -161,7 +161,7 @@ public:
 
 	void ComputeHash();
 	bool Update();
-	u64 dataHash();
+	u64 dataHash(const u8 *data);
 	void noteTextureData(u64 hash, u32 bytes);	// Deadcast perf
 	virtual void UploadToGPU(int width, int height, const u8 *temp_tex_buffer, bool mipmapped, bool mipmapsIncluded = false) = 0;
 	// Deadcast: UploadToGPU with the data written later by write (the upload worker), if the renderer can
