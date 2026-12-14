@@ -87,6 +87,7 @@ public:
 #include "rend/texconv.h"
 #include "overlay.h"
 #include "panel.h"
+#include "shadercache.h"
 #include "wsi/context.h"
 #include <vector>
 
@@ -118,7 +119,7 @@ public:
 
 	vk::PhysicalDevice GetPhysicalDevice() const { return physicalDevice; }
 	vk::Device GetDevice() const { return *device; }
-	vk::PipelineCache GetPipelineCache() const { return *pipelineCache; }
+	ShaderCache& GetShaderCache() { return shaderCache; }
 	vk::RenderPass GetRenderPass() const { return *renderPass; }
 	vk::CommandBuffer GetCurrentCommandBuffer() const { return *commandBuffers[GetCurrentImageIndex()]; }
 	vk::DescriptorPool GetDescriptorPool() const { return *descriptorPool; }
@@ -288,7 +289,7 @@ private:
 
 	std::vector<vk::UniqueFence> drawFences;
 
-	vk::UniquePipelineCache pipelineCache;
+	ShaderCache shaderCache;
 
 	std::unique_ptr<QuadPipeline> quadPipelineWithAlpha;
 	std::unique_ptr<QuadPipeline> quadPipeline;

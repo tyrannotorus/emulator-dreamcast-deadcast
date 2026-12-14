@@ -244,6 +244,15 @@ std::string findNaomiBios(const std::string& name)
 	return "";
 }
 
+std::string getGameDataPath(const std::string& extension)
+{
+	std::string path = getSavestatePath(0, true);
+	const std::string state = ".state";
+	if (path.size() > state.size() && path.compare(path.size() - state.size(), state.size(), state) == 0)
+		path.resize(path.size() - state.size());
+	return path + extension;
+}
+
 std::string getSavestatePath(int index, bool writable)
 {
 	std::string state_file = get_file_basename(settings.content.fileName);
@@ -301,11 +310,6 @@ std::string getSavestatePath(int index, bool writable)
 		}
 		return lastPath;
 	}
-}
-
-std::string getShaderCachePath(const std::string& filename)
-{
-	return get_writable_data_path(filename);
 }
 
 std::string getTextureLoadPath(const std::string& gameId)

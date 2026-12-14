@@ -3,6 +3,7 @@
 #include "link.h"
 #include "netplay.h"
 #include "rows.h"
+#include "shaders.h"
 #include "ui.h"
 #include "cfg/cfg.h"
 #include "cfg/option.h"
@@ -792,6 +793,8 @@ bool openWith(Screen first)
 {
 	ui::setDisplay(&display);
 	grabFrame();
+	// what the driver compiled since, kept now: never at exit, where a write can be cut short
+	shaders::save();
 	st.previewSlot = -1;
 	st.awaiting = EMU_BTN_NONE;
 	st.link = false;

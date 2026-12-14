@@ -249,41 +249,7 @@ bool VulkanContext::InitDevice()
 	    descriptorPool = device->createDescriptorPoolUnique(vk::DescriptorPoolCreateInfo(vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
 	    		40000, pool_sizes));
 
-	    constexpr const char *PipelineSection = "validate";
-	    constexpr const char *PipelineKey = "vkPipelineCache";
-
-	    std::string cachePath = hostfs::getShaderCachePath("vulkan_pipeline.cache");
-	    bool pipelineCacheCorrupted = config::loadBool(PipelineSection, PipelineKey, false);
-	    if (pipelineCacheCorrupted) {
-	    	flycast::unlink(cachePath.c_str());
-	    	config::saveBool(PipelineSection, PipelineKey, false);
-	    }
-	    FILE *f = nowide::fopen(cachePath.c_str(), "rb");
-	    if (f == nullptr)
-	    	pipelineCache = device->createPipelineCacheUnique(vk::PipelineCacheCreateInfo());
-	    else
-	    {
-	    	std::fseek(f, 0, SEEK_END);
-	    	size_t cacheSize = std::ftell(f);
-	    	std::fseek(f, 0, SEEK_SET);
-	    	u8 *cacheData = new u8[cacheSize];
-	    	if (std::fread(cacheData, 1, cacheSize, f) != cacheSize)
-	    		cacheSize = 0;
-	    	std::fclose(f);
-    		// if this is still true in the next init, it means the cache file is corrupted
-    		config::saveBool(PipelineSection, PipelineKey, true);
-	    	try {
-	    		pipelineCache = device->createPipelineCacheUnique(vk::PipelineCacheCreateInfo(vk::PipelineCacheCreateFlags(), cacheSize, cacheData));
-	    		INFO_LOG(RENDERER, "Vulkan pipeline cache loaded from %s: %zd bytes", cachePath.c_str(), cacheSize);
-	    	}
-	    	catch (const vk::SystemError& err) {
-	    		WARN_LOG(RENDERER, "Error loading pipeline cache: %s", err.what());
-	    		pipelineCache = device->createPipelineCacheUnique(vk::PipelineCacheCreateInfo());
-	    		flycast::unlink(cachePath.c_str());
-	    	}
-    		delete [] cacheData;
-    		config::saveBool(PipelineSection, PipelineKey, false);
-	    }
+	    shaderCache.init(*device);
 	    allocator.Init(physicalDevice, *device);
 
 	    shaderManager = std::make_unique<ShaderManager>();
@@ -737,20 +703,6 @@ void VulkanContext::term()
 		}
 	}
 	inFlightObjects.clear();
-	if (device && pipelineCache)
-	{
-		std::vector<u8> cacheData = device->getPipelineCacheData(*pipelineCache);
-		if (!cacheData.empty())
-		{
-			std::string cachePath = hostfs::getShaderCachePath("vulkan_pipeline.cache");
-			FILE *f = nowide::fopen(cachePath.c_str(), "wb");
-			if (f != nullptr)
-			{
-				(void)std::fwrite(&cacheData[0], 1, cacheData.size(), f);
-				std::fclose(f);
-			}
-		}
-	}
 	overlay.reset();
 	framebuffers.clear();
 	renderPass.reset();
@@ -766,7 +718,8 @@ void VulkanContext::term()
 	drawFences.clear();
 	panel.term();
 	allocator.Term();
-	pipelineCache.reset();
+	// Deadcast: never written here, at exit (shadercache.h)
+	shaderCache.term();
 	device.reset();
 	instance.reset();
 }

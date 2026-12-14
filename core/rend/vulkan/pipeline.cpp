@@ -163,8 +163,7 @@ void PipelineManager::CreateModVolPipeline(ModVolMode mode, int cullMode, bool n
 	);
 
 	modVolPipelines[hash(mode, cullMode, naomi2)] =
-			GetContext()->GetDevice().createGraphicsPipelineUnique(GetContext()->GetPipelineCache(),
-					graphicsPipelineCreateInfo).value;
+			GetContext()->GetShaderCache().createGraphicsPipeline(graphicsPipelineCreateInfo);
 }
 
 void PipelineManager::CreateDepthPassPipeline(int cullMode, bool naomi2)
@@ -276,8 +275,7 @@ void PipelineManager::CreateDepthPassPipeline(int cullMode, bool naomi2)
 	);
 
 	depthPassPipelines[hash(cullMode, naomi2)] =
-			GetContext()->GetDevice().createGraphicsPipelineUnique(GetContext()->GetPipelineCache(),
-					graphicsPipelineCreateInfo).value;
+			GetContext()->GetShaderCache().createGraphicsPipeline(graphicsPipelineCreateInfo);
 }
 
 void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const PolyParam& pp, int gpuPalette, bool dithering)
@@ -443,6 +441,5 @@ void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const Pol
 	  renderPass                                  // renderPass
 	);
 
-	pipelines[hash(listType, sortTriangles, &pp, gpuPalette, dithering)] = GetContext()->GetDevice().createGraphicsPipelineUnique(GetContext()->GetPipelineCache(),
-			graphicsPipelineCreateInfo).value;
+	pipelines[hash(listType, sortTriangles, &pp, gpuPalette, dithering)] = GetContext()->GetShaderCache().createGraphicsPipeline(graphicsPipelineCreateInfo);
 }

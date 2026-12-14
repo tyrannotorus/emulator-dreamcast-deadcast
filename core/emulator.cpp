@@ -54,6 +54,7 @@
 #include "hw/sh4/sh4_interpreter.h"
 #include "hw/sh4/dyna/ngen.h"
 #include "deadcast/codecache.h"
+#include "deadcast/shaders.h"
 #include "oslib/i18n.h"
 
 settings_t settings;
@@ -689,6 +690,8 @@ void Emulator::loadGame(const char *path, LoadProgress *progress)
 		}
 		// reload settings so that all settings can be overridden
 		loadGameSpecificSettings();
+		// Deadcast: the game's own shader cache, before its first frame
+		deadcast::shaders::open();
 		// Deadcast: the AICA thread as they say (in step with the SH4 in a netplay session)
 		aica::applyThreadedAudio();
 		NetworkHandshake::init();

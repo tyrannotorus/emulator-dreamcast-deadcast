@@ -88,11 +88,7 @@ bool mappedAsBefore(u32 vaddr, u32 paddr, u32 size)
 
 std::string file()
 {
-	std::string path = hostfs::getSavestatePath(0, true);
-	const std::string ext = ".state";
-	if (path.size() > ext.size() && path.compare(path.size() - ext.size(), ext.size(), ext) == 0)
-		path.resize(path.size() - ext.size());
-	return path + ".blocks";
+	return hostfs::getGameDataPath(".blocks");
 }
 
 bool inMainRam(u32 addr)
