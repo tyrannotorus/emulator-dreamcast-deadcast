@@ -126,7 +126,7 @@ void QuadPipeline::CreatePipeline()
 	  subpass                                     // subpass
 	);
 
-	pipeline = GetContext()->GetDevice().createGraphicsPipelineUnique(GetContext()->GetPipelineCache(), graphicsPipelineCreateInfo).value;
+	pipeline = GetContext()->GetShaderCache().createGraphicsPipeline(graphicsPipelineCreateInfo);
 }
 
 void QuadPipeline::Init(ShaderManager *shaderManager, vk::RenderPass renderPass, int subpass)

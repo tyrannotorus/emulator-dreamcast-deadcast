@@ -20,6 +20,8 @@ target_sources(${PROJECT_NAME} PRIVATE
         pipeline.h
         quad.cpp
         quad.h
+        shadercache.cpp
+        shadercache.h
         shaders.cpp
         shaders.h
         texture.cpp

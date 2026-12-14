@@ -1,6 +1,8 @@
 // Deadcast's settings (rows.h). Not listed: the TV standard and the cable, kept NTSC and VGA for the Brick's screen.
 #include "rows.h"
+#include "shaders.h"
 #include "types.h"
+#include "ui.h"
 
 #include <utility>
 #include <vector>
@@ -48,6 +50,21 @@ namespace deadui::options
 
 using deadcast::rows::row;
 
+namespace
+{
+
+// Emulator's Delete Shader Cache: this game's, compiled again as it is needed
+void deleteShaderCache()
+{
+	std::string error;
+	if (deadcast::shaders::remove(error))
+		ui::message("Shader cache deleted.");
+	else
+		ui::message("Shader cache not deleted: " + error);
+}
+
+}
+
 const std::vector<Page>& pages()
 {
 	static const std::vector<Page> list {
@@ -65,6 +82,8 @@ const std::vector<Page>& pages()
 					{ { "Default", 0 }, { "Nearest", 1 }, { "Linear", 2 } }),
 			row(config::DSPEnabled, "Audio DSP", "Sound effects such as reverb. Slower."),
 			row(config::ThreadedAudio, "Threaded Audio", "Turning off can fix some games."),
+		}, {
+			{ "Delete Shader Cache", "This game's. Rebuilt as it plays.", deleteShaderCache, deadcast::shaders::available },
 		} },
 	};
 	return list;

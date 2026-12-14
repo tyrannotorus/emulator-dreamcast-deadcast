@@ -18,6 +18,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         profiler.h
         rows.cpp
         rows.h
+        shaders.h
         uploadworker.cpp
         uploadworker.h
         waitloops.cpp

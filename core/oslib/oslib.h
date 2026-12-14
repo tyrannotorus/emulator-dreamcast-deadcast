@@ -59,11 +59,12 @@ namespace hostfs
 	std::string findBios(const std::string& prefix, const std::string& names);
 
 	std::string getSavestatePath(int index, bool writable);
+	// Deadcast: a file of the game's own beside its save states, <disc><extension> (".blocks", ".shaders")
+	std::string getGameDataPath(const std::string& extension);
 
 	std::string getTextureLoadPath(const std::string& gameId);
 	std::string getTextureDumpPath();
 
-	std::string getShaderCachePath(const std::string& filename);
 	void saveScreenshot(const std::string& name, const std::vector<u8>& data);
 
 	const std::vector<std::string>& getCdromDrives();
