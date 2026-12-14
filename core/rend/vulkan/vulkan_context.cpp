@@ -249,7 +249,7 @@ bool VulkanContext::InitDevice()
 	    descriptorPool = device->createDescriptorPoolUnique(vk::DescriptorPoolCreateInfo(vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
 	    		40000, pool_sizes));
 
-	    shaderCache.init(*device);
+	    shaderCache.init(physicalDevice, *device);
 	    allocator.Init(physicalDevice, *device);
 
 	    shaderManager = std::make_unique<ShaderManager>();
