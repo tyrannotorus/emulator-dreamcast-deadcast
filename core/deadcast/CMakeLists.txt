@@ -2,6 +2,7 @@ target_sources(${PROJECT_NAME} PRIVATE
         codecache.cpp
         codecache.h
         device.cpp
+        discs.cpp
         device.h
         link.cpp
         link.h

@@ -69,6 +69,15 @@ void insertDisk(const std::string& path);
 void openLid();
 bool isOpen();
 bool isLoaded();
+// Deadcast: the disc changed as a player would: the lid opened now, the disc put in and the lid closed a second of the
+// game's time later, the drive then busy for a second (as insertDisk). settings.content stays the disc the game started
+// from: its saves and settings are named after it (deadcast/discs.h)
+void changeDisc(const std::string& path);
+// the lid open for a change: nothing saved now (the change is not in a state)
+bool changingDisc();
+// Deadcast: the disc in the drive replaced at once, for a save state about to set the drive's state; throws
+// FlycastException on a disc that cannot be opened (the disc in the drive then kept)
+void putDisc(const std::string& path);
 
 }
 

@@ -1,5 +1,6 @@
 #include "menu.h"
 #include "device.h"
+#include "discs.h"
 #include "link.h"
 #include "netplay.h"
 #include "rows.h"
@@ -23,6 +24,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <memory>
@@ -516,6 +518,11 @@ bool saveState()
 		ui::message("No save states in a game started as two players.\nIts own saves (on the VMU) work.");
 		return false;
 	}
+	if (discs::changing())
+	{
+		ui::message("The disc is being changed. Save once it is in.");
+		return false;
+	}
 	// its picture: the frame the menu opened over
 	std::vector<u8> png;
 	if (!st.frame.empty())
@@ -533,12 +540,29 @@ bool saveState()
 		ui::message("The game could not be saved.");
 		return false;
 	}
+	// a game on several discs: the disc in the drive beside the state, else no state (it would load with the wrong one)
+	std::string error;
+	const std::string stateFile = hostfs::getSavestatePath(st.slot, true);
+	if (!discs::stateSaved(stateFile, error))
+	{
+		ERROR_LOG(SAVESTATE, "Menu: saving to slot %d: %s", st.slot + 1, error.c_str());
+		std::remove(stateFile.c_str());
+		ui::message("The game could not be saved.");
+		return false;
+	}
 	keepSlot();
 	return true;
 }
 
 bool loadState()
 {
+	std::string error;
+	if (!discs::beforeLoad(hostfs::getSavestatePath(st.slot, false), error))
+	{
+		ERROR_LOG(SAVESTATE, "Menu: loading slot %d: %s", st.slot + 1, error.c_str());
+		ui::message("The game could not be loaded.\n" + error);
+		return false;
+	}
 	try {
 		dc_loadstate(st.slot);
 	} catch (const FlycastException& e) {
