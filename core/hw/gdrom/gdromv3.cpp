@@ -1216,16 +1216,22 @@ static int getGDROMTicks()
 {
 	if (SB_GDST & 1)
 	{
-		if (config::FastGDRomLoad)
-			return 512;
 		u32 len = SB_GDLEN == 0 ? 0x02000000 : SB_GDLEN;
+		int ticks;
 		if (len - SB_GDLEND > 10240)
 			// Large transfers: GD-ROM transfer rate 1.8 MB/s
-			return sh4CyclesForXfer(10240, 1'800'000);
+			ticks = sh4CyclesForXfer(10240, 1'800'000);
 		else
 			// Small transfers: Max G1 bus rate: 50 MHz x 16 bits
 			// ...slowed down to 25 MB/s for wsb2k2
-			return sh4CyclesForXfer(std::min<u32>(10240, len - SB_GDLEND), 25'000'000);
+			ticks = sh4CyclesForXfer(std::min<u32>(10240, len - SB_GDLEND), 25'000'000);
+		// Deadcast: fast loading never slower than the hardware. A flat 512 cycles made a 32-byte transfer (256 cycles,
+		// done at once, below a timeslice) land two timeslices late; the boot ROM's CD-R loader starts the last 32 bytes
+		// of a scrambled 1ST_READ.BIN and aborts the read without waiting for them, so under the dynarec the abort came
+		// first and those bytes were never written (CDI images of Rush 2049 and Hydro Thunder: issues #9, #10)
+		if (config::FastGDRomLoad)
+			ticks = std::min(ticks, 512);
+		return ticks;
 	}
 	else
 		return 0;
