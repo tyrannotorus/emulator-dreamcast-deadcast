@@ -1580,10 +1580,7 @@ public:
 				ptrdiff_t start = GetBuffer()->GetCursorOffset();
 				// TODO Call no_update instead (and check CpuRunning less frequently?)
 				Sub(x2, x28, offsetof(Sh4RCB, cntx));	// 3 ops
-				if (RAM_SIZE == 32_MB)
-					Ubfx(w1, w29, 1, 24);
-				else
-					Ubfx(w1, w29, 1, 23);
+				Ubfx(w1, w29, 1, FPCB_BITS);
 				Ldr(x0, MemOperand(x2, x1, LSL, 3));	// Get block entry point
 				Br(x0);
 				// sadly no any easy way to check this at compile time
@@ -1819,12 +1816,7 @@ public:
 		if (!mmu_enabled())
 		{
 			Sub(x2, x28, offsetof(Sh4RCB, cntx));
-			if (RAM_SIZE == 32_MB)
-				Ubfx(w1, w29, 1, 24);	// 24+1 bits: 32 MB
-			else if (RAM_SIZE == 16_MB)
-				Ubfx(w1, w29, 1, 23);	// 23+1 bits: 16 MB
-			else
-				die("Unsupported RAM_SIZE");
+			Ubfx(w1, w29, 1, FPCB_BITS);
 			Ldr(x0, MemOperand(x2, x1, LSL, 3));
 			Br(x0);
 		}
@@ -1875,12 +1867,7 @@ public:
 			Mov(w1, w29);
 			Bind(&fpcb);
 			Sub(x3, x28, offsetof(Sh4RCB, cntx));
-			if (RAM_SIZE == 32_MB)
-				Ubfx(w1, w1, 1, 24);
-			else if (RAM_SIZE == 16_MB)
-				Ubfx(w1, w1, 1, 23);
-			else
-				die("Unsupported RAM_SIZE");
+			Ubfx(w1, w1, 1, FPCB_BITS);
 			Ldr(x0, MemOperand(x3, x1, LSL, 3));
 			// a block not compiled yet is not kept: its code is about to change
 			Mov(x3, reinterpret_cast<uintptr_t>(ngen_FailedToFindBlock));

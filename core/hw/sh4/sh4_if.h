@@ -232,6 +232,11 @@ constexpr size_t SqTaRegionsOffset = offsetof(Sh4Context, jitSave) + 64;
 
 #define FPCB_SIZE (RAM_SIZE_MAX/2)
 #define FPCB_MASK (FPCB_SIZE -1)
+// Deadcast: a pc's entry in fpcb is its bits 1-24 (FPCA in blockmanager.cpp) whatever the RAM size, in the dynarec's
+// own lookups too: with 16 MB, looked up by bits 1-23 there, a pc in RAM's second mirror (0x8D000000) missed the
+// block compiled for it, and compiled it again over it (Verify Failed in bm_AddBlock)
+constexpr u32 FPCB_BITS = 24;
+static_assert(FPCB_SIZE == 1u << FPCB_BITS, "fpcb indexed by a pc's bits 1-24");
 #if HOST_CPU == CPU_ARM
 // The arm32 dynarec context register (r8) points past the end of the Sh4RCB struct.
 // To get a pointer to the fpcb table, we substract sizeof(Sh4RCB), which we
