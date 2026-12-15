@@ -76,8 +76,9 @@ const std::vector<Page>& pages()
 					{ { "Japanese", 0 }, { "English", 1 }, { "German", 2 }, { "French", 3 }, { "Spanish", 4 },
 					  { "Italian", 5 }, { "Default", 6 } }),
 			row(config::VmuSound, "VMU Sounds", "VMU beeps."),
-		}, {
-			{ "Change Disc", "For a game on several discs.", deadcast::discs::openPage, deadcast::discs::changeable },
+		}, {}, {
+			{ "Change Disc", "Changes as the menu closes.", deadcast::discs::names, deadcast::discs::picked,
+			  deadcast::discs::pick, deadcast::discs::changeable },
 		} },
 		{ "Emulator", "Deadcast settings.", {
 			row(config::ShowFPS, "Show FPS", "Frame rate overlay."),

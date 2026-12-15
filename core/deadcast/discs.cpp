@@ -1,9 +1,9 @@
 // Deadcast: a game on several discs (discs.h)
 #include "discs.h"
 #include "netplay.h"
-#include "ui.h"
 #include "emulator.h"
 #include "imgread/common.h"
+#include "oslib/oslib.h"
 #include "oslib/storage.h"
 #include "reios/reios.h"
 #include "stdclass.h"
@@ -24,8 +24,6 @@ namespace deadcast::discs
 {
 namespace
 {
-
-namespace ui = deadui::ui;
 
 // what a disc's IP.BIN says of it
 struct Header
@@ -93,18 +91,13 @@ struct Discs
 	int started = 0;
 	std::string startedPath;
 	int inDrive = 0;			// the disc in the drive
+	int picked = 0;				// Change Disc's pick, put in as the menu closes (0: none)
 };
 
 Discs& discs()
 {
 	static Discs *d = new Discs;
 	return *d;
-}
-
-std::string fileName(const std::string& path)
-{
-	const size_t slash = path.find_last_of('/');
-	return slash == std::string::npos ? path : path.substr(slash + 1);
 }
 
 // the disc images in the started disc's folder, their headers read: the ones of this game's discs kept
@@ -172,59 +165,10 @@ const std::vector<Found>& found()
 	return d.found;
 }
 
-bool searchEnded()
-{
-	Discs& d = discs();
-	std::lock_guard<std::mutex> lock(d.mutex);
-	return d.done;
-}
-
 // the state file's: the disc in the drive as it was saved
 std::string discFile(const std::string& stateFile)
 {
 	return stateFile + ".disc";
-}
-
-void change(const Found& disc)
-{
-	Discs& d = discs();
-	gdr::changeDisc(disc.path);
-	d.inDrive = disc.number;
-	ui::finish(ui::Result::Resume);
-}
-
-ui::Screen discPage()
-{
-	Discs& d = discs();
-	ui::Screen screen;
-	screen.title = "Change Disc";
-	const std::vector<Found>& list = found();
-	for (int n = 1; n <= d.count; n++)
-	{
-		const std::string name = "Disc " + std::to_string(n);
-		bool any = false;
-		for (const Found& f : list)
-		{
-			if (f.number != n)
-				continue;
-			any = true;
-			ui::Item item = ui::entry(n == d.inDrive ? name + " (in the drive)" : name, fileName(f.path), [f] { change(f); });
-			if (n == d.inDrive)
-				item.available = [] { return false; };
-			screen.items.push_back(std::move(item));
-		}
-		if (!any)
-		{
-			ui::Item item = ui::entry(name + " (not found)", "", [] {});
-			item.available = [] { return false; };
-			screen.items.push_back(std::move(item));
-		}
-	}
-	screen.desc = "Change discs when the game asks.";
-	// the first row not greyed
-	screen.selected = (int)screen.items.size() - 1;
-	ui::move(screen, 1);
-	return screen;
 }
 
 }
@@ -261,15 +205,52 @@ bool changeable()
 	return discs().count > 1 && !netplay::twoPlayerRun();
 }
 
-void openPage()
+std::vector<std::string> names()
 {
-	if (searchEnded())
-		ui::push(discPage());
-	else
-		ui::busy("Looking for discs...", [] {
-			found();
-			ui::push(discPage());
-		});
+	Discs& d = discs();
+	if (d.count < 2)
+		return { "Disc 1" };
+	const std::vector<Found>& list = found();
+	std::vector<std::string> names;
+	for (int n = 1; n <= d.count; n++)
+	{
+		const bool any = std::any_of(list.begin(), list.end(), [n](const Found& f) { return f.number == n; });
+		names.push_back("Disc " + std::to_string(n) + (any ? "" : " (not found)"));
+	}
+	return names;
+}
+
+int picked()
+{
+	Discs& d = discs();
+	if (d.count < 2)
+		return 0;
+	return (d.picked != 0 ? d.picked : d.inDrive) - 1;
+}
+
+void pick(int index)
+{
+	Discs& d = discs();
+	if (d.count >= 2)
+		d.picked = index + 1;
+}
+
+void menuClosed(bool toGame)
+{
+	Discs& d = discs();
+	const int number = d.picked;
+	d.picked = 0;
+	if (!toGame || number == 0 || number == d.inDrive)
+		return;
+	for (const Found& f : found())
+		if (f.number == number)
+		{
+			gdr::changeDisc(f.path);
+			d.inDrive = number;
+			return;
+		}
+	WARN_LOG(GDROM, "Deadcast: discs: disc %d picked, not found", number);
+	os_notify(("Disc " + std::to_string(number) + " not found.").c_str(), 5000);
 }
 
 bool changing()
@@ -320,8 +301,12 @@ bool beforeLoad(const std::string& stateFile, std::string& error)
 		}
 		number = n;
 	}
+	// the state's disc, not one picked before the load
 	if (number == d.inDrive)
+	{
+		d.picked = 0;
 		return true;
+	}
 	for (const Found& f : found())
 		if (f.number == number)
 		{
@@ -334,6 +319,7 @@ bool beforeLoad(const std::string& stateFile, std::string& error)
 			}
 			NOTICE_LOG(SAVESTATE, "Deadcast: discs: disc %d put in for the state", number);
 			d.inDrive = number;
+			d.picked = 0;
 			return true;
 		}
 	error = "Disc " + std::to_string(number) + " not found.";
