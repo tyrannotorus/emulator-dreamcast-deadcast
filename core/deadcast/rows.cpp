@@ -1,5 +1,6 @@
 // Deadcast's settings (rows.h). Not listed: the TV standard and the cable, kept NTSC and VGA for the Brick's screen.
 #include "rows.h"
+#include "discs.h"
 #include "shaders.h"
 #include "types.h"
 #include "ui.h"
@@ -75,6 +76,8 @@ const std::vector<Page>& pages()
 					{ { "Japanese", 0 }, { "English", 1 }, { "German", 2 }, { "French", 3 }, { "Spanish", 4 },
 					  { "Italian", 5 }, { "Default", 6 } }),
 			row(config::VmuSound, "VMU Sounds", "VMU beeps."),
+		}, {
+			{ "Change Disc", "For a game on several discs.", deadcast::discs::openPage, deadcast::discs::changeable },
 		} },
 		{ "Emulator", "Deadcast settings.", {
 			row(config::ShowFPS, "Show FPS", "Frame rate overlay."),

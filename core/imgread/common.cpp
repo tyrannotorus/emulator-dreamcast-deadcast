@@ -6,6 +6,7 @@
 #include "hw/sh4/sh4_sched.h"
 #include "serialize.h"
 #include "oslib/i18n.h"
+#include "oslib/oslib.h"
 
 Disc* chd_parse(const char* file, std::vector<u8> *digest);
 Disc* gdi_parse(const char* file, std::vector<u8> *digest);
@@ -16,6 +17,9 @@ Disc *cdio_parse(const char *file, std::vector<u8> *digest);
 static u32 NullDriveDiscType;
 Disc* disc;
 static int schedId = -1;
+// Deadcast: changeDisc's lid, closed by this a second after it opened, on the disc waiting
+static int lidSchedId = -1;
+static std::string discWaiting;
 
 constexpr Disc* (*drivers[])(const char* path, std::vector<u8> *digest)
 {
@@ -387,16 +391,74 @@ void insertDisk(const std::string& path)
 
 }
 
+namespace gdr
+{
+
+// changeDisc's lid closed on the disc waiting, the drive busy for a second as after insertDisk
+static int closeLid(int tag, int sch_cycl, int jitter, void *arg)
+{
+	const std::string path = std::move(discWaiting);
+	discWaiting.clear();
+	try {
+		if (!doDiscSwap(path))
+			throw FlycastException("not a disc image");
+	} catch (const FlycastException& e) {
+		ERROR_LOG(GDROM, "Deadcast: changing discs: %s: %s", path.c_str(), e.what());
+		os_notify("The disc could not be read.", 5000, e.what());
+		NullDriveDiscType = NoDisk;
+		gd_setdisc();
+		return 0;
+	}
+	NOTICE_LOG(GDROM, "Deadcast: changing discs: the lid closed on %s", path.c_str());
+	sns_asc = 4;
+	sns_ascq = 1;
+	sns_key = 2;
+	SecNumber.Status = GD_BUSY;
+	sh4_sched_request(schedId, SH4_MAIN_CLOCK); // 1 s
+	return 0;
+}
+
+void changeDisc(const std::string& path)
+{
+	termDrive();
+	NullDriveDiscType = Open;
+	gd_setdisc();
+	discWaiting = path;
+	sh4_sched_request(lidSchedId, SH4_MAIN_CLOCK); // 1 s
+	NOTICE_LOG(GDROM, "Deadcast: changing discs: the lid opened for %s", path.c_str());
+}
+
+bool changingDisc() {
+	return !discWaiting.empty();
+}
+
+void putDisc(const std::string& path)
+{
+	// opened before the disc in the drive goes: one that cannot be leaves it there
+	Disc *next = OpenDisc(path);
+	sh4_sched_request(lidSchedId, -1);
+	discWaiting.clear();
+	termDrive();
+	disc = next;
+	INFO_LOG(GDROM, "gdrom: Opened image \"%s\"", path.c_str());
+}
+
+}
+
 void libGDR_init()
 {
 	verify(schedId == -1);
 	schedId = sh4_sched_register(0, discSwapCallback);
+	lidSchedId = sh4_sched_register(0, gdr::closeLid);
 }
 void libGDR_term()
 {
 	gdr::termDrive();
 	sh4_sched_unregister(schedId);
 	schedId = -1;
+	sh4_sched_unregister(lidSchedId);
+	lidSchedId = -1;
+	discWaiting.clear();
 }
 
 void libGDR_serialize(Serializer& ser)
@@ -407,6 +469,9 @@ void libGDR_serialize(Serializer& ser)
 }
 void libGDR_deserialize(Deserializer& deser)
 {
+	// Deadcast: a change under way is not in the state
+	sh4_sched_request(lidSchedId, -1);
+	discWaiting.clear();
 	deser >> NullDriveDiscType;
 	deser >> q_subchannel;
 	if (deser.version() >= Deserializer::V46)
