@@ -2,10 +2,10 @@
 #include <string>
 #include <vector>
 
-// Deadcast: a game on several discs (Skies of Arcadia's two). Each disc's own header says which it is (its IP.BIN: the
-// product number, and "1/2" for disc 1 of 2): the other discs are found by their headers, never by their file names,
-// in the folder of the disc started. Only for a disc whose header says it is one of several; a disc image whose header
-// does not (scene CD-R images often carry another game's) takes no part.
+// Deadcast: a game on several discs. Each disc's own header says which it is (its IP.BIN: the product number, and
+// "1/2" for disc 1 of 2): the other discs are found by their headers, never by their file names, in the folder of the
+// disc started. Only for a disc whose header says it is one of several; a disc image whose header does not (many CD-R
+// images carry another game's) takes no part.
 //
 // The disc started stays the game's name for its save states, settings and shader cache: a state records the disc that
 // was in the drive (a file beside it), and loading it puts that disc back in first.

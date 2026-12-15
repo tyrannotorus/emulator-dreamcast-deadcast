@@ -1,7 +1,6 @@
 // Deadcast: a game on several discs (discs.h)
 #include "discs.h"
 #include "netplay.h"
-#include "emulator.h"
 #include "imgread/common.h"
 #include "oslib/oslib.h"
 #include "oslib/storage.h"
@@ -82,7 +81,6 @@ struct Discs
 {
 	std::mutex mutex;
 	std::condition_variable ended;
-	bool searching = false;
 	bool done = false;
 	std::vector<Found> found;	// by number, the disc started too
 
@@ -152,7 +150,6 @@ void search()
 	std::lock_guard<std::mutex> lock(d.mutex);
 	d.found = std::move(found);
 	d.done = true;
-	d.searching = false;
 	d.ended.notify_all();
 }
 
@@ -192,10 +189,6 @@ void find()
 	d.started = header.number;
 	d.inDrive = header.number;
 	d.startedPath = settings.content.path;
-	{
-		std::lock_guard<std::mutex> lock(d.mutex);
-		d.searching = true;
-	}
 	NOTICE_LOG(GDROM, "Deadcast: discs: %s is disc %d of %d: looking for the others", d.product.c_str(), d.started, d.count);
 	std::thread(search).detach();
 }
