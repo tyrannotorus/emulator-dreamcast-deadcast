@@ -428,7 +428,8 @@ void changeDisc(const std::string& path)
 	NOTICE_LOG(GDROM, "Deadcast: changing discs: the lid opened for %s", path.c_str());
 }
 
-bool changingDisc() {
+bool changingDisc()
+{
 	return !discWaiting.empty();
 }
 

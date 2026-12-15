@@ -24,7 +24,6 @@
 #include "utils.h"
 #include "emulator.h"
 #include "oslib/oslib.h"
-#include "oslib/directory.h"
 #include "rend/transform_matrix.h"
 #include "deadcast/device.h"
 
