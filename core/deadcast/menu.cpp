@@ -999,6 +999,7 @@ Result frame()
 	st.frame.clear();
 	st.preview.clear();
 	st.biosFile.clear();
+	discs::menuClosed(result == ui::Result::Resume);
 	switch (result)
 	{
 	case ui::Result::Quit:

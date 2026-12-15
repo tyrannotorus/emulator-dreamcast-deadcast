@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <vector>
 
 // Deadcast: a game on several discs (Skies of Arcadia's two). Each disc's own header says which it is (its IP.BIN: the
 // product number, and "1/2" for disc 1 of 2): the other discs are found by their headers, never by their file names,
@@ -15,9 +16,14 @@ namespace deadcast::discs
 void find();
 // the game is on several discs, and no two-player game: Console's Change Disc
 bool changeable();
-// Console's Change Disc: the game's discs, the one in the drive greyed, one picked changed as a player would (the
-// lid opened, the disc put in a second later): the game goes on at once
-void openPage();
+// Console's Change Disc, Left/Right: "Disc 1" to the game's last, one not found saying so (a game on one disc: "Disc 1",
+// the row greyed); the disc in the drive, or the one picked since; a disc picked (by its index)
+std::vector<std::string> names();
+int picked();
+void pick(int index);
+// the menu closed: back to the game, the disc picked changed as a player would (the lid opened, the disc put in a
+// second of the game's time later); otherwise (Quit, Restart) the pick dropped
+void menuClosed(bool toGame);
 // a state just saved to this file: the disc in the drive recorded beside it (several discs only); false with why
 bool stateSaved(const std::string& stateFile, std::string& error);
 // a state about to be loaded from this file: the disc it was saved with put in the drive first; false with why
