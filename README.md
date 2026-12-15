@@ -104,6 +104,11 @@ give Deadcast's folder a different name than another Dreamcast pak's (`Sega Drea
 `DC.pak`). `Roms/map.txt` renames folders in the menu, one per line: the folder's name, a tab, the
 name to show.
 
+A game on several discs: keep its discs in one folder, under any names. Deadcast knows each disc by the
+disc number in its header; Options > Console > Change Disc picks the disc to put in as the menu closes,
+when the game asks for it. A save state remembers the disc that was in. Images whose header gives no
+disc number (most `.cdi`) are left out.
+
 The BIOS goes in the pak's own `bios/` folder (`Emus/tg5040/DC-DEADCAST.pak/bios/`): `dc_boot.bin` for
 Dreamcast discs, `naomi.zip` for NAOMI games. Deadcast looks there first, then in `Bios/DC/`, where
 other Dreamcast paks keep theirs; if neither has it, it shows which file to copy where. A Pak Store
