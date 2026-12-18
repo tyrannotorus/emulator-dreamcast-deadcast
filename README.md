@@ -6,9 +6,9 @@ A Sega Dreamcast emulator targeting optimal performance on the Trimui Brick/Hamm
 <img width="640" height="480" alt="Sega Rally 2 v1 003 (1999)(Sega)(US) ! emu 19761108-053907 38" src="https://github.com/user-attachments/assets/c3af2529-b985-452a-ba65-3a18c04f8e32" />
 
 # Features
-- Many games play well or close to full speed on the TrimUI Brick/Hammer.
+- All (known and tested) games run at full-speed on TrimUI Brick/Hammer and Anbernic H700 devices.
 - USB-C / Bluetooth device-to-device co-op play.
-- In-app Recomp store for game mods
+- In-app Recomp store for custom recomp modules.
 
 # Installation to Trimui Brick/Hammers
 1. Install Deadcast via the [NextUI](https://github.com/LoveRetro/NextUI) [Pak Store](https://github.com/LoveRetro/nextui-pak-store).
