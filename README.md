@@ -1,5 +1,5 @@
 # Deadcast
-A Sega Dreamcast emulator targeting optimal performance on the Trimui Brick/Hammer and Anbernic devices with H700 chipsets.
+A Sega Dreamcast emulator, originally based on [Flycast](https://github.com/flyinghead/flycast), targeting optimal performance for the Trimui Brick/Hammer and Anbernic devices with H700 chipsets.
 
 <img width="640" height="480" alt="Dead or Alive 2 (USA) emu 19761108-053740 56" src="https://github.com/user-attachments/assets/b91cdcc7-76e1-40f4-a4d0-d0ec36cd9d03" />
 <img width="640" height="480" alt="NBA 2K2 v1 000 (2001)(Sega)(US) ! 1S emu 19761108-054023 29" src="https://github.com/user-attachments/assets/225ae1df-f75c-40d6-8956-7d8442dab0be" />
@@ -21,8 +21,7 @@ A Sega Dreamcast emulator targeting optimal performance on the Trimui Brick/Hamm
 3. Put the Dreamcast BIOS (`dc_boot.bin`) in the `/Emus/tg5040/DC-DEADCAST.pak/bios/` folder on your SD Card.
 
 # Credits
-- [Reicast](https://github.com/skmp/reicast-emulator): the Dreamcast emulator Flycast was derived from.
-- [Flycast](https://github.com/flyinghead/flycast): the emulator Deadcast is built from.
+- [Flycast](https://github.com/flyinghead/flycast): the basis for Deadcast.
 - [Flycastrophe](https://github.com/Helaas/Flycastrophe): a Flycast core built on Deadcast's speed changes, whose own improvements were shared back.
 - [dreamcomp](https://github.com/cherryduck/dreamcomp): the Dreamcast recompiler the recomp engine builds on.
 - [Rez Recompiled](https://github.com/tyrannotorus/recomp-dreamcast-rez): the port the Rez recomp module comes from.
