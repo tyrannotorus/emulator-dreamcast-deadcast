@@ -323,6 +323,7 @@ private:
 		hash |= (u64)(pp->tcw.PixelFmt == PixelBumpMap) << 31;
 		hash |= (u64)dithering << 32;
 		hash |= (u64)solidDepth << 33;
+		hash |= (u64)(sortTriangles && pp->writesSolidDepth()) << 34;
 
 		return hash;
 	}

@@ -267,14 +267,14 @@ void Drawer::DrawList(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 }
 
 // Deadcast: the depth of the solid pixels of the translucent strips that a later one may reach behind
-// (markSolidTranslucent), before the strips themselves
+// (markSolidTranslucent), before the strips themselves; a strip that is all solid writes its own in DrawList
 void Drawer::DrawSolidDepth(const vk::CommandBuffer& cmdBuffer, const std::vector<PolyParam>& polys, u32 first, u32 last)
 {
 	static const float scopeColor[4] = { 0.50f, 0.50f, 0.25f, 1.0f };
 	CommandBufferDebugScope _(cmdBuffer, "DrawSolidDepth", scopeColor);
 
 	for (u32 i = first; i < last; i++)
-		if (polys[i].solidDepth && polys[i].count > 2)
+		if (polys[i].needsSolidDepthPass() && polys[i].count > 2)
 			DrawPoly(cmdBuffer, ListType_Translucent, true, polys[i], polys[i].first, polys[i].count, true);
 }
 
@@ -552,6 +552,8 @@ vk::CommandBuffer TextureDrawer::BeginRenderPass()
 			texture->deferDeleteResource(commandPool);
 		}
 		textureCache->SetInFlight(texture);
+		texture->solidTexels = false;	// drawn, not uploaded
+		texture->anySolidTexel = true;
 
 		constexpr vk::ImageUsageFlags imageUsage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled;
 		if (!texture->image || texture->format != vk::Format::eR8G8B8A8Unorm
