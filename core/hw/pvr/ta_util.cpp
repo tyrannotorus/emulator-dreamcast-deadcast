@@ -18,6 +18,8 @@
  */
 #include "ta_ctx.h"
 #include "pvr_mem.h"
+#include "rend/TexCache.h"
+#include "cfg/option.h"
 #include <algorithm>
 #include <cmath>
 #include <glm/glm.hpp>
@@ -386,20 +388,171 @@ void sortPolyParams(std::vector<PolyParam>& polys, int first, int end, rend_cont
 	placeLargestPlane(&polys[first], pp_end, ctx);
 }
 
+namespace {
+struct Extent {
+	float x0 = 1e38f, y0 = 1e38f, z0 = 1e38f, x1 = -1e38f, y1 = -1e38f, z1 = -1e38f;
+	float laterZ0;	// the farthest point of this strip and all after it
+	u8 alpha0 = 255, alpha1 = 0;
+	bool unbounded = false;	// has a vertex at infinity or NaN
+};
+}
+
+// Deadcast (markSolidTranslucent): a triangle of a strip that the GPU culls, i its place in the strip
+static inline bool isCulled(const Vertex *t, u32 cullMode, u32 i)
+{
+	if (cullMode < 2)
+		return false;
+	const float area = (t[1].x - t[0].x) * (t[2].y - t[0].y) - (t[2].x - t[0].x) * (t[1].y - t[0].y);
+	return ((area < 0) != (bool)(i & 1)) == (cullMode == 2);
+}
+
+// The depth (1/w) of a triangle's plane over the screen: x, y, constant. False for a triangle with no area. In double:
+// a vertex the camera is about to pass is a million pixels away, its depth hundreds of times the others'.
+static inline bool depthPlane(const Vertex *t, double plane[3])
+{
+	const double x1 = (double)t[1].x - t[0].x, y1 = (double)t[1].y - t[0].y, z1 = (double)t[1].z - t[0].z;
+	const double x2 = (double)t[2].x - t[0].x, y2 = (double)t[2].y - t[0].y, z2 = (double)t[2].z - t[0].z;
+	const double area = x1 * y2 - x2 * y1;
+	if (fabs(area) < 1e-6)
+		return false;
+	const double inv = 1.0 / area;
+	plane[0] = (z1 * y2 - z2 * y1) * inv;
+	plane[1] = (x1 * z2 - x2 * z1) * inv;
+	plane[2] = t[0].z - plane[0] * t[0].x - plane[1] * t[0].y;
+	return true;
+}
+
+// Is all of triangle t outside of one of triangle s's edges, or within a quarter pixel of it: neighbours in a surface
+// share an edge
+static inline bool isApart(const Vertex *s, const Vertex *t)
+{
+	const float side = (s[1].x - s[0].x) * (s[2].y - s[0].y) - (s[2].x - s[0].x) * (s[1].y - s[0].y) < 0 ? -1.f : 1.f;
+	for (int i = 0; i < 3; i++)
+	{
+		const Vertex& a = s[i];
+		const Vertex& b = s[i == 2 ? 0 : i + 1];
+		const float x = (b.x - a.x) * side, y = (b.y - a.y) * side;
+		const float d0 = x * (t[0].y - a.y) - y * (t[0].x - a.x);
+		const float d1 = x * (t[1].y - a.y) - y * (t[1].x - a.x);
+		const float d2 = x * (t[2].y - a.y) - y * (t[2].x - a.x);
+		if (std::max(std::max(d0, d1), d2) <= 0.25f * (fabsf(x) + fabsf(y)))
+			return true;
+	}
+	return false;
+}
+
+// Is a plane (x, y, constant) over 0 somewhere in what two triangles share inside a box: t cut along the box's sides,
+// then along the edges of s
+static bool isPositiveInBoth(const Vertex *s, const Vertex *t, const double plane[3], float x0, float y0, float x1, float y1)
+{
+	struct Point { float x, y; } points[2][12] = { { { t[0].x, t[0].y }, { t[1].x, t[1].y }, { t[2].x, t[2].y } } };
+	int count = 3, current = 0;
+	// the box: inside where x - x0, x1 - x, y - y0 and y1 - y are not negative
+	const float sides[4][3] = { { 1.f, 0.f, -x0 }, { -1.f, 0.f, x1 }, { 0.f, 1.f, -y0 }, { 0.f, -1.f, y1 } };
+	for (int i = 0; i < 4 && count > 0; i++, current ^= 1)
+	{
+		const Point *in = points[current];
+		Point *out = points[current ^ 1];
+		int kept = 0;
+		for (int j = 0; j < count; j++)
+		{
+			const Point& p = in[j];
+			const Point& q = in[j + 1 == count ? 0 : j + 1];
+			const float dp = sides[i][0] * p.x + sides[i][1] * p.y + sides[i][2];
+			const float dq = sides[i][0] * q.x + sides[i][1] * q.y + sides[i][2];
+			if (dp >= 0)
+				out[kept++] = p;
+			if ((dp >= 0) != (dq >= 0))
+			{
+				const float f = dp / (dp - dq);
+				out[kept++] = { p.x + (q.x - p.x) * f, p.y + (q.y - p.y) * f };
+			}
+		}
+		count = kept;
+	}
+	const float side = (s[1].x - s[0].x) * (s[2].y - s[0].y) - (s[2].x - s[0].x) * (s[1].y - s[0].y) < 0 ? -1.f : 1.f;
+	for (int i = 0; i < 3 && count > 0; i++, current ^= 1)
+	{
+		const Vertex& a = s[i];
+		const Vertex& b = s[i == 2 ? 0 : i + 1];
+		const float x = (b.x - a.x) * side, y = (b.y - a.y) * side;
+		const Point *in = points[current];
+		Point *out = points[current ^ 1];
+		int kept = 0;
+		for (int j = 0; j < count; j++)
+		{
+			const Point& p = in[j];
+			const Point& q = in[j + 1 == count ? 0 : j + 1];
+			const float dp = x * (p.y - a.y) - y * (p.x - a.x);
+			const float dq = x * (q.y - a.y) - y * (q.x - a.x);
+			if (dp >= 0)
+				out[kept++] = p;
+			if ((dp >= 0) != (dq >= 0))
+			{
+				const float f = dp / (dp - dq);
+				out[kept++] = { p.x + (q.x - p.x) * f, p.y + (q.y - p.y) * f };
+			}
+		}
+		count = kept;
+	}
+	for (int j = 0; j < count; j++)
+		if (plane[0] * points[current][j].x + plane[1] * points[current][j].y + plane[2] > 0)
+			return true;
+	return false;
+}
+
+// Does strip b have a point behind strip a, both drawn at it on the screen. meet: where their boxes and the screen
+// meet, and b's farthest depth
+static bool reachesBehind(const Vertex *a, u32 countA, u32 cullA, const Vertex *b, u32 countB, u32 cullB, const Extent& meet)
+{
+	for (u32 i = 0; i + 2 < countA; i++)
+	{
+		const Vertex *s = &a[i];
+		const float sx0 = std::max(std::min(std::min(s[0].x, s[1].x), s[2].x), meet.x0);
+		const float sx1 = std::min(std::max(std::max(s[0].x, s[1].x), s[2].x), meet.x1);
+		const float sy0 = std::max(std::min(std::min(s[0].y, s[1].y), s[2].y), meet.y0);
+		const float sy1 = std::min(std::max(std::max(s[0].y, s[1].y), s[2].y), meet.y1);
+		const float sz1 = std::max(std::max(s[0].z, s[1].z), s[2].z);
+		if (sx1 - sx0 <= 0.5f || sy1 - sy0 <= 0.5f || meet.z0 >= sz1)
+			continue;
+		double planeS[3];
+		if (isCulled(s, cullA, i) || !depthPlane(s, planeS))
+			continue;
+		const float margin = sz1 * 2e-5f;	// the same surface: not behind
+		for (u32 j = 0; j + 2 < countB; j++)
+		{
+			const Vertex *t = &b[j];
+			const float x0 = std::max(sx0, std::min(std::min(t[0].x, t[1].x), t[2].x));
+			const float x1 = std::min(sx1, std::max(std::max(t[0].x, t[1].x), t[2].x));
+			const float y0 = std::max(sy0, std::min(std::min(t[0].y, t[1].y), t[2].y));
+			const float y1 = std::min(sy1, std::max(std::max(t[0].y, t[1].y), t[2].y));
+			if (x1 - x0 <= 0.5f || y1 - y0 <= 0.5f || std::min(std::min(t[0].z, t[1].z), t[2].z) >= sz1 - margin)
+				continue;
+			double planeT[3];
+			if (isCulled(t, cullB, j) || !depthPlane(t, planeT))
+				continue;
+			// how far behind s it gets where their boxes meet, at most, then where they do
+			const double gap[3] = { planeS[0] - planeT[0], planeS[1] - planeT[1], planeS[2] - planeT[2] - margin };
+			if (gap[2] + std::max(gap[0] * x0, gap[0] * x1) + std::max(gap[1] * y0, gap[1] * y1) > 0
+					&& !isApart(s, t) && !isApart(t, s) && isPositiveInBoth(s, t, gap, x0, y0, x1, y1))
+				return true;
+		}
+	}
+	return false;
+}
+
 //
 // Deadcast: the PowerVR sorts translucent polygons per pixel, so a solid pixel hides whatever is behind it. Sorted by
 // strip, a strip drawn later (its farthest point is nearer) can have parts behind an earlier one: games draw whole
-// characters in this list, textures with a 1-bit alpha for the most part, and the inside of a mouth came over the lips.
-// So a strip that a later one may reach behind (their boxes meet on the screen, and their depths) has the depth of its
-// solid pixels drawn before the list (Drawer::DrawSolidDepth): the depth test then leaves out what they hide. Other
-// strips cost nothing. Pixels neither solid nor empty are still blended in the strips' order.
+// characters in this list, and the inside of a mouth came over the lips.
+// So a strip that a later one reaches behind (a triangle of the later strip has a point behind one of its triangles,
+// both drawn there) leaves the depth of its solid pixels, and the depth test leaves out what they hide. A strip with no
+// other pixels (its texture's texels and its vertices all solid) writes it as it is drawn; the others have it drawn
+// before the list, a second draw (Drawer::DrawSolidDepth). Pixels neither solid nor empty are still blended in the
+// strips' order.
 //
 void markSolidTranslucent(std::vector<PolyParam>& polys, int first, int end, const rend_context& ctx)
 {
-	struct Extent {
-		float x0 = 1e38f, y0 = 1e38f, z0 = 1e38f, x1 = -1e38f, y1 = -1e38f, z1 = -1e38f;
-		float laterZ0;	// the farthest point of this strip and all after it
-	};
 	static std::vector<Extent> extents;
 	extents.assign(end - first, Extent());
 	float laterZ0 = 1e38f;
@@ -412,42 +565,93 @@ void markSolidTranslucent(std::vector<PolyParam>& polys, int first, int end, con
 			{
 				const Vertex& vtx = ctx.verts[v];
 				if (is_vertex_inf(vtx))
+				{
+					e.unbounded = true;
 					continue;
+				}
 				e.x0 = std::min(e.x0, vtx.x);
 				e.x1 = std::max(e.x1, vtx.x);
 				e.y0 = std::min(e.y0, vtx.y);
 				e.y1 = std::max(e.y1, vtx.y);
 				e.z0 = std::min(e.z0, vtx.z);
 				e.z1 = std::max(e.z1, vtx.z);
+				e.alpha0 = std::min(e.alpha0, vtx.col[3]);
+				e.alpha1 = std::max(e.alpha1, vtx.col[3]);
 			}
 		laterZ0 = std::min(laterZ0, e.z0);
 		e.laterZ0 = laterZ0;
 	}
+	constexpr u8 SolidAlpha = 254;	// games' own full alpha is often that
 	// can a pixel of the strip hide what is behind it: its alpha 1, and nothing of the background kept then
-	const auto canBeSolid = [&ctx](const PolyParam& pp) {
-		if (pp.count < 3 || pp.isNaomi2() || pp.isp.ZWriteDis || pp.tsp.SrcSelect || pp.tsp.DstSelect
+	const auto canBeSolid = [](const PolyParam& pp, const Extent& e) {
+		if (pp.isp.ZWriteDis || pp.tsp.SrcSelect || pp.tsp.DstSelect
 				|| (pp.tsp.DstInstr != 0 && pp.tsp.DstInstr != 5)		// zero, 1 - source alpha
 				|| pp.tsp.FogCtrl == 3
 				|| (pp.pcw.Texture && pp.tsp.FilterMode > 1 && pp.tcw.MipMapped))	// a trilinear pass
 			return false;
-		if (!pp.tsp.UseAlpha || (pp.pcw.Texture && pp.tsp.ShadInstr < 2))
-			return true;	// the texture's alpha
-		for (u32 v = pp.first; v < pp.first + pp.count; v++)
-			if (ctx.verts[v].col[3] >= 254)
-				return true;
-		return false;
+		// the alpha: the texture's, the vertices', or both
+		const bool textureAlpha = pp.pcw.Texture && pp.tsp.ShadInstr != 2 && !pp.tsp.IgnoreTexA && pp.tcw.PixelFmt != PixelBumpMap;
+		const bool vertexAlpha = pp.tsp.UseAlpha && !(pp.pcw.Texture && pp.tsp.ShadInstr < 2);
+		return (!textureAlpha || pp.texture == nullptr || pp.texture->anySolidTexel) && (!vertexAlpha || e.alpha1 >= SolidAlpha);
 	};
+	// is every pixel of a strip that can be solid
+	const auto isAllSolid = [](const PolyParam& pp, const Extent& e) {
+		if (pp.tsp.ColorClamp)
+			return false;
+		if (pp.pcw.Texture)
+		{
+			if (pp.tcw.PixelFmt == PixelBumpMap)
+				return false;
+			if (pp.tsp.ShadInstr != 2 && !pp.tsp.IgnoreTexA && (pp.texture == nullptr || !pp.texture->solidTexels))
+				return false;
+			if (pp.tsp.ShadInstr < 2)
+				return true;
+		}
+		return !pp.tsp.UseAlpha || e.alpha0 >= SolidAlpha;
+	};
+	// the screen (a widescreen picture goes past its sides)
+	const float screenX0 = config::Widescreen ? -1e38f : 0.f;
+	const float screenX1 = config::Widescreen ? 1e38f : (float)ctx.globClip.x;
+	const float screenY1 = (float)ctx.globClip.y;
 	for (int i = first; i < end; i++)
 	{
 		PolyParam& pp = polys[i];
 		pp.solidDepth = false;
 		const Extent& e = extents[i - first];
-		if (e.x0 > e.x1 || !canBeSolid(pp))
+		if (e.x0 > e.x1)
+		{
+			pp.allSolid = !pp.isNaomi2();	// draws nothing: no say in the strip it is merged with
+			continue;
+		}
+		pp.allSolid = false;
+		if (!canBeSolid(pp, e))
+			continue;
+		pp.allSolid = isAllSolid(pp, e);
+		// its part of the screen
+		Extent on = e;
+		on.x0 = std::max(on.x0, screenX0);
+		on.x1 = std::min(on.x1, screenX1);
+		on.y0 = std::max(on.y0, 0.f);
+		on.y1 = std::min(on.y1, screenY1);
+		if (on.x1 - on.x0 <= 0.5f || on.y1 - on.y0 <= 0.5f)
 			continue;
 		for (int j = i + 1; j < end && extents[j - first].laterZ0 < e.z1; j++)
 		{
 			const Extent& later = extents[j - first];
-			if (later.z0 < e.z1 && later.x0 < e.x1 && e.x0 < later.x1 && later.y0 < e.y1 && e.y0 < later.y1)
+			if (later.z0 >= e.z1 || later.x0 >= on.x1 || on.x0 >= later.x1 || later.y0 >= on.y1 || on.y0 >= later.y1)
+				continue;
+			Extent meet;
+			meet.x0 = std::max(on.x0, later.x0);
+			meet.x1 = std::min(on.x1, later.x1);
+			meet.y0 = std::max(on.y0, later.y0);
+			meet.y1 = std::min(on.y1, later.y1);
+			meet.z0 = later.z0;
+			if (meet.x1 - meet.x0 <= 0.5f || meet.y1 - meet.y0 <= 0.5f)
+				continue;
+			// a strip with a vertex at infinity is taken to reach behind: its triangles are not those of its vertices
+			if (e.unbounded || later.unbounded
+					|| reachesBehind(&ctx.verts[pp.first], pp.count, pp.isp.CullMode,
+							&ctx.verts[polys[j].first], polys[j].count, polys[j].isp.CullMode, meet))
 			{
 				pp.solidDepth = true;
 				break;
@@ -721,6 +925,7 @@ void makePrimRestartIndex(std::vector<PolyParam>& polys, int first, int end, boo
 			dupe_next_vtx = poly->isp.CullMode >= 2 && poly->isp.CullMode != last_poly->isp.CullMode;
 			first_index = last_poly->first;
 			last_poly->solidDepth |= poly->solidDepth;
+			last_poly->allSolid &= poly->allSolid;
 		}
 		else
 		{
@@ -818,6 +1023,7 @@ void makeIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, re
 			dupe_next_vtx = true;
 			first_index = last_poly->first;
 			last_poly->solidDepth |= poly->solidDepth;
+			last_poly->allSolid &= poly->allSolid;
 		}
 		else
 		{

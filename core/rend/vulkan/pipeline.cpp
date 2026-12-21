@@ -333,7 +333,7 @@ void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const Pol
 	else
 		depthOp = depthOps[pp.isp.DepthMode];
 	bool depthWriteEnable;
-	if (solidDepth)
+	if (solidDepth || (sortTriangles && pp.writesSolidDepth()))
 		depthWriteEnable = true;
 	else if (sortTriangles /* && !config::PerStripSorting */)
 		// FIXME temporary work-around for intel driver bug

@@ -465,6 +465,81 @@ u64 BaseTextureCacheData::dataHash(const u8 *data)
 	return hash;
 }
 
+// Deadcast: are all the texels' alphas 1, at every mipmap level (solidTexels), and are any (anySolidTexel). data: as
+// for dataHash, size bytes of it. Unknown for palettes, whose entries change without the texture: not all, maybe some.
+void BaseTextureCacheData::scanAlpha(const u8 *data, u32 bytes)
+{
+	solidTexels = false;
+	anySolidTexel = true;
+	u16 mask;
+	switch (tcw.PixelFmt)
+	{
+	case Pixel565:
+	case PixelYUV:
+		solidTexels = true;
+		return;
+	case Pixel1555:
+	case PixelReserved:
+		mask = 0x8000;
+		break;
+	case Pixel4444:
+		mask = 0xf000;
+		break;
+	default:
+		return;
+	}
+	if (tcw.VQ_Comp)
+	{
+		// each codebook entry's 4 texels: all solid, some solid; then the entries the texture uses, if that decides
+		const u16 *codebook = (const u16 *)data;
+		u8 kind[256];	// bit 0: all solid, bit 1: some
+		u32 allCount = 0, someCount = 0;
+		for (u32 i = 0; i < 256; i++, codebook += 4)
+		{
+			const bool all = (codebook[0] & codebook[1] & codebook[2] & codebook[3] & mask) == mask;
+			const bool some = (codebook[0] & mask) == mask || (codebook[1] & mask) == mask
+					|| (codebook[2] & mask) == mask || (codebook[3] & mask) == mask;
+			kind[i] = all | (some << 1);
+			allCount += all;
+			someCount += some;
+		}
+		if (allCount == 256 || someCount == 0)
+		{
+			solidTexels = allCount == 256;
+			anySolidTexel = someCount != 0;
+			return;
+		}
+		u8 seenAll = 1, seenSome = 0;
+		for (u32 i = VQ_CODEBOOK_SIZE; i < bytes && (seenAll || !seenSome); i++)
+		{
+			seenAll &= kind[data[i]];
+			seenSome |= kind[data[i]] >> 1;
+		}
+		solidTexels = seenAll;
+		anySolidTexel = seenSome;
+		return;
+	}
+	// a mipmapped texture's first texel, its 1x1 level, is not at its start
+	const u16 *texel = (const u16 *)data + (tcw.MipMapped ? OtherMipPoint[0] : 0);
+	const u16 *const end = (const u16 *)(data + bytes);
+	bool all = true, some = false;
+	while (texel < end && (all || !some))
+	{
+		const u16 *const blockEnd = std::min(texel + 512, end);
+		u16 allOf = 0xffff;
+		bool someOf = false;
+		for (; texel < blockEnd; texel++)
+		{
+			allOf &= *texel;
+			someOf |= (*texel & mask) == mask;
+		}
+		all &= (allOf & mask) == mask;
+		some |= someOf;
+	}
+	solidTexels = all;
+	anySolidTexel = some;
+}
+
 void BaseTextureCacheData::ComputeHash()
 {
 	// Include everything but texaddr, reserved and stride. Palette textures don't have ScanOrder
@@ -680,6 +755,13 @@ bool BaseTextureCacheData::Update()
 	}
 	perfTextureUpdated(size);
 	noteTextureData(newDataHash, size);
+	if (size == originalSize && !custom_texture.enabled())
+		scanAlpha(snapBase, readEnd - startAddress);
+	else
+	{
+		solidTexels = false;
+		anySolidTexel = true;
+	}
 	if (custom_texture.enabled())
 	{
 		u32 oldHash = texture_hash;

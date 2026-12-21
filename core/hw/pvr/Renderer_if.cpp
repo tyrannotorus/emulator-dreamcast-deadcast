@@ -165,7 +165,8 @@ static void dumpPolys(rend_context& rc, const std::string& path)
 				pp.tsp.ClampU, pp.tsp.ClampV, pp.tsp.FlipU, pp.tsp.FlipV,
 				pp.isp.DepthMode, pp.isp.CullMode, pp.isp.ZWriteDis,
 				pp.pcw.Offset, pp.pcw.Gouraud, pp.pcw.Col_Type, pp.pcw.Volume, pp.pcw.Shadow,
-				x0, x1, y0, y1, z0, z1, a0, a1, c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], pp.solidDepth);
+				x0, x1, y0, y1, z0, z1, a0, a1, c0[0], c0[1], c0[2], c1[0], c1[1], c1[2],
+				pp.writesSolidDepth() ? 2 : pp.solidDepth);
 		}
 	};
 	for (size_t i = 0; i < rc.render_passes.size(); i++)

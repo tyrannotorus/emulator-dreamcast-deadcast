@@ -76,6 +76,8 @@ public:
 		uploadedHash = other.uploadedHash;
 		uploadedType = other.uploadedType;
 		uploadedGpuPalette = other.uploadedGpuPalette;
+		solidTexels = other.solidTexels;
+		anySolidTexel = other.anySolidTexel;
 		old_vqtexture_hash = other.old_vqtexture_hash;
 		old_texture_hash = other.old_texture_hash;
 		std::swap(custom_image_data, other.custom_image_data);
@@ -116,6 +118,9 @@ public:
 	u64 uploadQueued = ~0ull;
 	TextureType uploadedType = TextureType::_565;
 	bool uploadedGpuPalette = false;
+	// Deadcast: every texel's alpha is 1, or some are (scanAlpha)
+	bool solidTexels = false;
+	bool anySolidTexel = true;
 	u32 old_vqtexture_hash;		// legacy hash for vq textures
 	u32 old_texture_hash;		// legacy hash
 	u8* custom_image_data;		// loaded custom image data
@@ -162,6 +167,7 @@ public:
 	void ComputeHash();
 	bool Update();
 	u64 dataHash(const u8 *data);
+	void scanAlpha(const u8 *data, u32 bytes);
 	void noteTextureData(u64 hash, u32 bytes);	// Deadcast perf
 	virtual void UploadToGPU(int width, int height, const u8 *temp_tex_buffer, bool mipmapped, bool mipmapsIncluded = false) = 0;
 	// Deadcast: UploadToGPU with the data written later by write (the upload worker), if the renderer can
