@@ -159,75 +159,21 @@ static void dumpPolys(rend_context& rc, const std::string& path)
 				}
 			}
 			fprintf(f, "%s %zu n %u tex %d addr %06x fmt %u vq %u mip %u | src %u dst %u ua %u ita %u shad %u fog %u filt %u clamp %u%u flip %u%u"
-					" | depth %u cull %u zwd %u | off %u gour %u coltype %u vol %u shadow %u | x %.0f-%.0f y %.0f-%.0f z %.7g-%.7g alpha %d-%d rgb %d,%d,%d-%d,%d,%d solid %d\n",
+					" | depth %u cull %u zwd %u | off %u gour %u coltype %u vol %u | x %.0f-%.0f y %.0f-%.0f z %.7g-%.7g alpha %d-%d rgb %d,%d,%d-%d,%d,%d\n",
 				name, i, pp.count, pp.pcw.Texture, pp.tcw.TexAddr << 3, pp.tcw.PixelFmt, pp.tcw.VQ_Comp, pp.tcw.MipMapped,
 				pp.tsp.SrcInstr, pp.tsp.DstInstr, pp.tsp.UseAlpha, pp.tsp.IgnoreTexA, pp.tsp.ShadInstr, pp.tsp.FogCtrl, pp.tsp.FilterMode,
 				pp.tsp.ClampU, pp.tsp.ClampV, pp.tsp.FlipU, pp.tsp.FlipV,
 				pp.isp.DepthMode, pp.isp.CullMode, pp.isp.ZWriteDis,
-				pp.pcw.Offset, pp.pcw.Gouraud, pp.pcw.Col_Type, pp.pcw.Volume, pp.pcw.Shadow,
-				x0, x1, y0, y1, z0, z1, a0, a1, c0[0], c0[1], c0[2], c1[0], c1[1], c1[2],
-				pp.writesSolidDepth() ? 2 : pp.solidDepth);
+				pp.pcw.Offset, pp.pcw.Gouraud, pp.pcw.Col_Type, pp.pcw.Volume,
+				x0, x1, y0, y1, z0, z1, a0, a1, c0[0], c0[1], c0[2], c1[0], c1[1], c1[2]);
 		}
 	};
 	for (size_t i = 0; i < rc.render_passes.size(); i++)
-		fprintf(f, "PASS %zu autosort %d op %u pt %u tr %u mvo %u mvo_tr %u\n", i, (int)rc.render_passes[i].autosort,
-				rc.render_passes[i].op_count, rc.render_passes[i].pt_count, rc.render_passes[i].tr_count,
-				rc.render_passes[i].mvo_count, rc.render_passes[i].mvo_tr_count);
+		fprintf(f, "PASS %zu autosort %d op %u pt %u tr %u\n", i, (int)rc.render_passes[i].autosort,
+				rc.render_passes[i].op_count, rc.render_passes[i].pt_count, rc.render_passes[i].tr_count);
 	dumpList("OP", rc.global_param_op);
 	dumpList("PT", rc.global_param_pt);
 	dumpList("TR", rc.global_param_tr);
-	// the modifier volumes: mode 0 a part, 1 inclusion, 2 exclusion; first and n in triangles
-	auto dumpVolumes = [&](const char *name, const std::vector<ModifierVolumeParam>& list) {
-		for (size_t i = 0; i < list.size(); i++)
-		{
-			const ModifierVolumeParam& mv = list[i];
-			float lo[3] = { 1e9f, 1e9f, 1e9f }, hi[3] = { -1e9f, -1e9f, -1e9f };
-			for (u32 t = mv.first; t < mv.first + mv.count && t < rc.modtrig.size(); t++)
-			{
-				const ModTriangle& tri = rc.modtrig[t];
-				const float v[3][3] = { { tri.x0, tri.y0, tri.z0 }, { tri.x1, tri.y1, tri.z1 }, { tri.x2, tri.y2, tri.z2 } };
-				for (const auto& p : v)
-					for (int k = 0; k < 3; k++) {
-						lo[k] = std::min(lo[k], p[k]);
-						hi[k] = std::max(hi[k], p[k]);
-					}
-			}
-			fprintf(f, "%s %zu first %u n %u mode %u last %u cull %u | x %.1f-%.1f y %.1f-%.1f z %.7g-%.7g\n", name, i,
-					mv.first, mv.count, mv.isp.DepthMode, mv.isp.VolumeLast, mv.isp.CullMode,
-					lo[0], hi[0], lo[1], hi[1], lo[2], hi[2]);
-		}
-	};
-	dumpVolumes("MVO", rc.global_param_mvo);
-	dumpVolumes("MVT", rc.global_param_mvo_tr);
-	fclose(f);
-
-	// the vertices, in <path>.bin: per polygon 8 words (list 0 OP, 1 PT, 2 TR; its number, ISP/TSP, TSP, TCW, PCW,
-	// tile clip, vertex count) and 7 a vertex (x, y, 1/w, u, v, colour, its number in the frame: the order the game
-	// sent it in), all ones between two strips
-	f = fopen((path + ".bin").c_str(), "wb");
-	if (f == nullptr)
-		return;
-	const std::vector<PolyParam> *lists[] = { &rc.global_param_op, &rc.global_param_pt, &rc.global_param_tr };
-	for (u32 l = 0; l < std::size(lists); l++)
-		for (size_t i = 0; i < lists[l]->size(); i++)
-		{
-			const PolyParam& pp = (*lists[l])[i];
-			const u32 header[8] = { l, (u32)i, pp.isp.full, pp.tsp.full, pp.tcw.full, pp.pcw.full, pp.tileclip, pp.count };
-			fwrite(header, sizeof(header), 1, f);
-			for (u32 j = 0; j < pp.count; j++)
-			{
-				const u32 v = rc.idx[pp.first + j];
-				u32 words[7] = { ~0u, ~0u, ~0u, ~0u, ~0u, ~0u, v };
-				if (v < rc.verts.size())
-				{
-					const Vertex& vt = rc.verts[v];
-					const float floats[5] = { vt.x, vt.y, vt.z, vt.u, vt.v };
-					memcpy(words, floats, sizeof(floats));
-					memcpy(&words[5], vt.col, sizeof(u32));
-				}
-				fwrite(words, sizeof(words), 1, f);
-			}
-		}
 	fclose(f);
 }
 

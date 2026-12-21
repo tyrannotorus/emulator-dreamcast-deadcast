@@ -65,8 +65,7 @@ struct PolyParam
 	int lightModel;
 	bool envMapping[2];
 	bool constantColor[2];
-	// Deadcast: translucent and sorted by strip (markSolidTranslucent): a later strip may reach behind its solid pixels,
-	// and whether it has no other pixels
+	// Deadcast (markSolidTranslucent): a later strip reaches behind its solid pixels; all its pixels are solid
 	bool solidDepth;
 	bool allSolid;
 
@@ -99,7 +98,7 @@ struct PolyParam
 		allSolid = false;
 	}
 
-	// Deadcast: the depth of its solid pixels: drawn with it, or before the list
+	// Deadcast: its solid pixels' depth is written as it is drawn, or in a pass before the list
 	bool writesSolidDepth() const { return solidDepth && allSolid; }
 	bool needsSolidDepthPass() const { return solidDepth && !allSolid; }
 

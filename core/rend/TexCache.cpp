@@ -465,8 +465,8 @@ u64 BaseTextureCacheData::dataHash(const u8 *data)
 	return hash;
 }
 
-// Deadcast: are all the texels' alphas 1, at every mipmap level (solidTexels), and are any (anySolidTexel). data: as
-// for dataHash, size bytes of it. Unknown for palettes, whose entries change without the texture: not all, maybe some.
+// Deadcast: is every texel's alpha 1 (solidTexels), is any (anySolidTexel). Palettes change on their own: not all, maybe
+// some.
 void BaseTextureCacheData::scanAlpha(const u8 *data, u32 bytes)
 {
 	solidTexels = false;
@@ -490,7 +490,7 @@ void BaseTextureCacheData::scanAlpha(const u8 *data, u32 bytes)
 	}
 	if (tcw.VQ_Comp)
 	{
-		// each codebook entry's 4 texels: all solid, some solid; then the entries the texture uses, if that decides
+		// per codebook entry: all or some of its 4 texels solid; the indices only if the codebook does not decide
 		const u16 *codebook = (const u16 *)data;
 		u8 kind[256];	// bit 0: all solid, bit 1: some
 		u32 allCount = 0, someCount = 0;
@@ -519,7 +519,7 @@ void BaseTextureCacheData::scanAlpha(const u8 *data, u32 bytes)
 		anySolidTexel = seenSome;
 		return;
 	}
-	// a mipmapped texture's first texel, its 1x1 level, is not at its start
+	// a mipmapped texture's 1x1 level is not at its start
 	const u16 *texel = (const u16 *)data + (tcw.MipMapped ? OtherMipPoint[0] : 0);
 	const u16 *const end = (const u16 *)(data + bytes);
 	bool all = true, some = false;
