@@ -65,6 +65,8 @@ struct PolyParam
 	int lightModel;
 	bool envMapping[2];
 	bool constantColor[2];
+	// Deadcast: translucent and sorted by strip: its solid pixels' depth drawn before the list (markSolidTranslucent)
+	bool solidDepth;
 
 	void init()
 	{
@@ -91,6 +93,7 @@ struct PolyParam
 		envMapping[1] = false;
 		constantColor[0] = false;
 		constantColor[1] = false;
+		solidDepth = false;
 	}
 
 	bool equivalentIgnoreCullingDirection(const PolyParam& other) const
@@ -440,6 +443,7 @@ void sortPolyParams(std::vector<PolyParam>& polys, int first, int end, rend_cont
 void fix_texture_bleeding(const std::vector<PolyParam>& polys, int first, int end, rend_context& ctx);
 void makeIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx);
 void makePrimRestartIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx, const u8 *joins = nullptr);
+void markSolidTranslucent(std::vector<PolyParam>& polys, int first, int end, const rend_context& ctx);
 const u8 *regroupTranslucent(std::vector<PolyParam>& polys, int first, int end, bool baseMerge, const rend_context& ctx);
 
 class TAParserException : public FlycastException

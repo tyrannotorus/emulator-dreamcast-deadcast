@@ -127,7 +127,7 @@ void BaseDrawer::scaleAndWriteFramebuffer(vk::CommandBuffer commandBuffer, Frame
 	delete scaledFB;
 }
 
-void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sortTriangles, const PolyParam& poly, u32 first, u32 count)
+void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sortTriangles, const PolyParam& poly, u32 first, u32 count, bool solidDepth)
 {
 	static const float scopeColor[4] = { 0.25f, 0.50f, 0.25f, 1.0f };
 	CommandBufferDebugScope _(cmdBuffer, "DrawPoly", scopeColor);
@@ -181,7 +181,7 @@ void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 		}
 	}
 
-	vk::Pipeline pipeline = pipelineManager->GetPipeline(listType, sortTriangles, poly, gpuPalette, dithering);
+	vk::Pipeline pipeline = pipelineManager->GetPipeline(listType, sortTriangles, poly, gpuPalette, dithering, solidDepth);
 	bindPipeline(cmdBuffer, pipeline);
 	if (poly.pcw.Texture || poly.isNaomi2())
 	{
@@ -264,6 +264,18 @@ void Drawer::DrawList(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 		if (pp->count > 2)
 			DrawPoly(cmdBuffer, listType, sortTriangles, *pp, pp->first, pp->count);
 	}
+}
+
+// Deadcast: the depth of the solid pixels of the translucent strips that a later one may reach behind
+// (markSolidTranslucent), before the strips themselves
+void Drawer::DrawSolidDepth(const vk::CommandBuffer& cmdBuffer, const std::vector<PolyParam>& polys, u32 first, u32 last)
+{
+	static const float scopeColor[4] = { 0.50f, 0.50f, 0.25f, 1.0f };
+	CommandBufferDebugScope _(cmdBuffer, "DrawSolidDepth", scopeColor);
+
+	for (u32 i = first; i < last; i++)
+		if (polys[i].solidDepth && polys[i].count > 2)
+			DrawPoly(cmdBuffer, ListType_Translucent, true, polys[i], polys[i].first, polys[i].count, true);
 }
 
 void Drawer::DrawModVols(const vk::CommandBuffer& cmdBuffer, int first, int count)
@@ -471,7 +483,10 @@ bool Drawer::Draw(const Texture *fogTexture, const Texture *paletteTexture)
 			if (!config::PerStripSorting)
 				DrawSorted(cmdBuffer, rendContext->sortedTriangles, previous_pass.sorted_tr_count, current_pass.sorted_tr_count, render_pass + 1 < (int)rendContext->render_passes.size());
 			else
+			{
+				DrawSolidDepth(cmdBuffer, rendContext->global_param_tr, previous_pass.tr_count, current_pass.tr_count);
 				DrawList(cmdBuffer, ListType_Translucent, true, rendContext->global_param_tr, previous_pass.tr_count, current_pass.tr_count);
+			}
         }
 		else
 			DrawList(cmdBuffer, ListType_Translucent, false, rendContext->global_param_tr, previous_pass.tr_count, current_pass.tr_count);

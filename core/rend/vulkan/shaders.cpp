@@ -55,6 +55,10 @@
 #include "spv/modvol_vert_d0_v.h"
 #include "spv/modvol_n2_vert_v.h"
 #include "spv/modvol_frag_d0_v.h"
+#include "spv/poly_frag_g0_s.h"
+#include "spv/poly_frag_g1_s.h"
+#include "spv/poly_frag_g0_vs.h"
+#include "spv/poly_frag_g1_vs.h"
 
 namespace
 {
@@ -75,10 +79,13 @@ const Spirv spirv[] = {
 	SPV(poly_vert_g0_d0_v), SPV(poly_vert_g1_d0_v),
 	SPV(poly_n2_vert_g0_t0_v), SPV(poly_n2_vert_g0_t1_v), SPV(poly_n2_vert_g1_t0_v), SPV(poly_n2_vert_g1_t1_v),
 	SPV(poly_frag_g0_v), SPV(poly_frag_g1_v), SPV(modvol_vert_d0_v), SPV(modvol_n2_vert_v), SPV(modvol_frag_d0_v),
+	// the depth of the solid pixels alone (Drawer::DrawSolidDepth)
+	SPV(poly_frag_g0_s), SPV(poly_frag_g1_s), SPV(poly_frag_g0_vs), SPV(poly_frag_g1_vs),
 };
 #undef SPV
 enum { PolyVert = 0, PolyN2Vert = 4, PolyFrag = 8, ModVolVert = 10, ModVolN2Vert = 12, ModVolFrag = 13, QuadVert = 15, QuadFrag = 17,
-	PolyVertV = 19, PolyN2VertV = 21, PolyFragV = 25, ModVolVertV = 27, ModVolN2VertV = 28, ModVolFragV = 29 };
+	PolyVertV = 19, PolyN2VertV = 21, PolyFragV = 25, ModVolVertV = 27, ModVolN2VertV = 28, ModVolFragV = 29,
+	PolyFragSolid = 30, PolyFragSolidV = 32 };
 
 // poly.frag's specialization constants: ids 0 to 13, a 32-bit value each
 const std::array<vk::SpecializationMapEntry, 14> fragmentMap = [] {
@@ -88,7 +95,7 @@ const std::array<vk::SpecializationMapEntry, 14> fragmentMap = [] {
 	return map;
 }();
 }
-static_assert(std::size(spirv) == 30, "ShaderManager::modules");
+static_assert(std::size(spirv) == 34, "ShaderManager::modules");
 
 vk::ShaderModule ShaderManager::get(int index)
 {
@@ -120,8 +127,8 @@ vk::ShaderModule ShaderManager::GetFragmentShader(const FragmentShaderParams& pa
 	};
 	spec.info = vk::SpecializationInfo(fragmentMap.size(), fragmentMap.data(), sizeof(spec.values), spec.values.data());
 	if (VulkanContext::Instance()->VertexDepth() && !params.divPosZ)
-		return get(PolyFragV + (params.gouraud ? 1 : 0));
-	return get(PolyFrag + (params.gouraud ? 1 : 0));
+		return get((params.solidDepth ? PolyFragSolidV : PolyFragV) + (params.gouraud ? 1 : 0));
+	return get((params.solidDepth ? PolyFragSolid : PolyFrag) + (params.gouraud ? 1 : 0));
 }
 
 vk::ShaderModule ShaderManager::GetModVolVertexShader(const ModVolShaderParams& params)
