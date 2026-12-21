@@ -53,6 +53,7 @@ struct FragmentShaderParams
 	bool divPosZ;
 	bool dithering;
 	bool solidDepth;	// Deadcast: the depth of the solid pixels alone, its own module (not a specialization constant)
+	bool lift;			// Deadcast: the depth raised by the rasterizer's rounding, its own module
 
 	u32 hash()
 	{
@@ -61,7 +62,7 @@ struct FragmentShaderParams
 			| ((u32)offset << 7) | ((u32)fog << 8) | ((u32)gouraud << 10)
 			| ((u32)bumpmap << 11) | ((u32)clamping << 12) | ((u32)trilinear << 13)
 			| ((u32)palette << 14) | ((u32)divPosZ << 16) | ((u32)dithering << 17)
-			| ((u32)solidDepth << 18);
+			| ((u32)solidDepth << 18) | ((u32)lift << 19);
 	}
 };
 
@@ -135,5 +136,5 @@ public:
 private:
 	vk::ShaderModule get(int index);
 
-	std::array<vk::UniqueShaderModule, 34> modules;
+	std::array<vk::UniqueShaderModule, 36> modules;
 };
