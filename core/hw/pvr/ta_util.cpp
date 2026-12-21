@@ -397,7 +397,7 @@ struct Extent {
 };
 }
 
-// Deadcast (markSolidTranslucent): a triangle of a strip that the GPU culls, i its place in the strip
+// Deadcast (markSolidTranslucent): does the GPU cull triangle i of a strip
 static inline bool isCulled(const Vertex *t, u32 cullMode, u32 i)
 {
 	if (cullMode < 2)
@@ -406,8 +406,8 @@ static inline bool isCulled(const Vertex *t, u32 cullMode, u32 i)
 	return ((area < 0) != (bool)(i & 1)) == (cullMode == 2);
 }
 
-// The depth (1/w) of a triangle's plane over the screen: x, y, constant. False for a triangle with no area. In double:
-// a vertex the camera is about to pass is a million pixels away, its depth hundreds of times the others'.
+// The depth (1/w) plane of a triangle: x, y, constant. False for no area. Double: near-camera vertices can be a million
+// pixels off screen.
 static inline bool depthPlane(const Vertex *t, double plane[3])
 {
 	const double x1 = (double)t[1].x - t[0].x, y1 = (double)t[1].y - t[0].y, z1 = (double)t[1].z - t[0].z;
@@ -422,8 +422,7 @@ static inline bool depthPlane(const Vertex *t, double plane[3])
 	return true;
 }
 
-// Is all of triangle t outside of one of triangle s's edges, or within a quarter pixel of it: neighbours in a surface
-// share an edge
+// Is triangle t outside one of s's edges, or within a quarter pixel of it (neighbours share an edge)
 static inline bool isApart(const Vertex *s, const Vertex *t)
 {
 	const float side = (s[1].x - s[0].x) * (s[2].y - s[0].y) - (s[2].x - s[0].x) * (s[1].y - s[0].y) < 0 ? -1.f : 1.f;
@@ -441,8 +440,7 @@ static inline bool isApart(const Vertex *s, const Vertex *t)
 	return false;
 }
 
-// Is a plane (x, y, constant) over 0 somewhere in what two triangles share inside a box: t cut along the box's sides,
-// then along the edges of s
+// Is a plane (x, y, constant) over 0 somewhere in the overlap of s, t and a box: t clipped by the box, then by s
 static bool isPositiveInBoth(const Vertex *s, const Vertex *t, const double plane[3], float x0, float y0, float x1, float y1)
 {
 	struct Point { float x, y; } points[2][12] = { { { t[0].x, t[0].y }, { t[1].x, t[1].y }, { t[2].x, t[2].y } } };
@@ -501,8 +499,8 @@ static bool isPositiveInBoth(const Vertex *s, const Vertex *t, const double plan
 	return false;
 }
 
-// Does strip b have a point behind strip a, both drawn at it on the screen. meet: where their boxes and the screen
-// meet, and b's farthest depth
+// Does strip b have a point behind strip a where both are drawn. meet: their boxes and the screen intersected, and
+// b's farthest depth
 static bool reachesBehind(const Vertex *a, u32 countA, u32 cullA, const Vertex *b, u32 countB, u32 cullB, const Extent& meet)
 {
 	for (u32 i = 0; i + 2 < countA; i++)
@@ -541,16 +539,10 @@ static bool reachesBehind(const Vertex *a, u32 countA, u32 cullA, const Vertex *
 	return false;
 }
 
-//
-// Deadcast: the PowerVR sorts translucent polygons per pixel, so a solid pixel hides whatever is behind it. Sorted by
-// strip, a strip drawn later (its farthest point is nearer) can have parts behind an earlier one: games draw whole
-// characters in this list, and the inside of a mouth came over the lips.
-// So a strip that a later one reaches behind (a triangle of the later strip has a point behind one of its triangles,
-// both drawn there) leaves the depth of its solid pixels, and the depth test leaves out what they hide. A strip with no
-// other pixels (its texture's texels and its vertices all solid) writes it as it is drawn; the others have it drawn
-// before the list, a second draw (Drawer::DrawSolidDepth). Pixels neither solid nor empty are still blended in the
-// strips' order.
-//
+// Deadcast: the PowerVR sorts translucent polygons per pixel, so a solid pixel hides what is behind it. Sorted by strip,
+// a later strip can still reach behind an earlier one. Such an earlier strip writes its solid pixels' depth so the
+// depth test drops what they hide: as it is drawn if all its pixels are solid, else in a pass before the list
+// (Drawer::DrawSolidDepth). Other pixels still blend in strip order.
 void markSolidTranslucent(std::vector<PolyParam>& polys, int first, int end, const rend_context& ctx)
 {
 	static std::vector<Extent> extents;
@@ -648,7 +640,7 @@ void markSolidTranslucent(std::vector<PolyParam>& polys, int first, int end, con
 			meet.z0 = later.z0;
 			if (meet.x1 - meet.x0 <= 0.5f || meet.y1 - meet.y0 <= 0.5f)
 				continue;
-			// a strip with a vertex at infinity is taken to reach behind: its triangles are not those of its vertices
+			// a vertex at infinity: assume it does
 			if (e.unbounded || later.unbounded
 					|| reachesBehind(&ctx.verts[pp.first], pp.count, pp.isp.CullMode,
 							&ctx.verts[polys[j].first], polys[j].count, polys[j].isp.CullMode, meet))

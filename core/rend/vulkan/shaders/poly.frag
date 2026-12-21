@@ -118,8 +118,8 @@ vec4 palettePixelBilinear(vec3 coords)
 void main()
 {
 #ifdef LIFT
-	// The GPU rounds a polygon's corners to 1/16 pixel, so its depth is off by up to its slope over 1/32 pixel in x and
-	// in y, and the depth of what it lies on by as much: a shadow a hair above the ground lost whole triangles to it
+	// The GPU rounds corners to 1/16 pixel: depth is off by up to its slope over 1/32 pixel in x and in y, enough for
+	// a decal just above a surface to fail the depth test
 	highp float lift = fwidth(DIV_POS_Z ? 100000.0 / vtx_uv.z : 100000.0 * vtx_uv.z) / 16.0;
 #endif
 
