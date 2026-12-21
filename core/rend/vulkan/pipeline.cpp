@@ -422,6 +422,8 @@ void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const Pol
 	params.divPosZ = divPosZ;
 	params.dithering = dithering;
 	params.solidDepth = solidDepth;
+	// Deadcast: only where the test is "equal or nearer" and no depth is left for a later "equal" to miss
+	params.lift = listType == ListType_Translucent && (sortTriangles || (pp.isp.DepthMode == 6 && pp.isp.ZWriteDis));
 	FragmentSpecialization spec;
 	vk::ShaderModule fragment_module = shaderManager->GetFragmentShader(params, spec);
 

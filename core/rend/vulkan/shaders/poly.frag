@@ -6,6 +6,7 @@
 // shader's is the depth, and the GPU can test it before shading (a shader that writes depth is tested after it,
 // hidden fragments shaded in full). Its own SPIR-V: a write behind a constant still declares DepthReplacing.
 // With SOLID_DEPTH, only the pixels that hide what is behind them, for their depth (Drawer::DrawSolidDepth).
+// With LIFT (and SOLID_DEPTH, whose depth is compared with it), the depth is raised by the rasterizer's rounding.
 #if pp_Gouraud == 0
 #define INTERPOLATION flat
 #else
@@ -116,6 +117,12 @@ vec4 palettePixelBilinear(vec3 coords)
 
 void main()
 {
+#ifdef LIFT
+	// The GPU rounds a polygon's corners to 1/16 pixel, so its depth is off by up to its slope over 1/32 pixel in x and
+	// in y, and the depth of what it lies on by as much: a shadow a hair above the ground lost whole triangles to it
+	highp float lift = fwidth(DIV_POS_Z ? 100000.0 / vtx_uv.z : 100000.0 * vtx_uv.z) / 16.0;
+#endif
+
 	// Clip inside the box
 	if (pp_ClipInside)
 	{
@@ -200,6 +207,9 @@ void main()
 
 #ifndef VDEPTH
 	highp float w = DIV_POS_Z ? 100000.0 / vtx_uv.z : 100000.0 * vtx_uv.z;
+#ifdef LIFT
+	w += lift;
+#endif
 	gl_FragDepth = log2(1.0 + max(w, -0.999999)) / 34.0;
 #endif
 
