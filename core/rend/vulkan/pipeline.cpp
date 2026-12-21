@@ -278,7 +278,7 @@ void PipelineManager::CreateDepthPassPipeline(int cullMode, bool naomi2)
 			GetContext()->GetShaderCache().createGraphicsPipeline(graphicsPipelineCreateInfo);
 }
 
-void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const PolyParam& pp, int gpuPalette, bool dithering)
+void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const PolyParam& pp, int gpuPalette, bool dithering, bool solidDepth)
 {
 	vk::PipelineVertexInputStateCreateInfo pipelineVertexInputStateCreateInfo = GetMainVertexInputStateCreateInfo(true, pp.isNaomi2());
 
@@ -333,7 +333,9 @@ void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const Pol
 	else
 		depthOp = depthOps[pp.isp.DepthMode];
 	bool depthWriteEnable;
-	if (sortTriangles /* && !config::PerStripSorting */)
+	if (solidDepth)
+		depthWriteEnable = true;
+	else if (sortTriangles /* && !config::PerStripSorting */)
 		// FIXME temporary work-around for intel driver bug
 		depthWriteEnable = GetContext()->GetVendorID() == VulkanContext::VENDOR_INTEL;
 	else
@@ -386,6 +388,8 @@ void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const Pol
 	  vk::BlendOp::eAdd,             // alphaBlendOp
 	  colorComponentFlags            // colorWriteMask
 	};
+	if (solidDepth)
+		pipelineColorBlendAttachmentState = vk::PipelineColorBlendAttachmentState();	// no colour written
 
 	vk::PipelineColorBlendStateCreateInfo pipelineColorBlendStateCreateInfo
 	(
@@ -417,6 +421,7 @@ void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const Pol
 	params.palette = gpuPalette;
 	params.divPosZ = divPosZ;
 	params.dithering = dithering;
+	params.solidDepth = solidDepth;
 	FragmentSpecialization spec;
 	vk::ShaderModule fragment_module = shaderManager->GetFragmentShader(params, spec);
 
@@ -441,5 +446,5 @@ void PipelineManager::CreatePipeline(u32 listType, bool sortTriangles, const Pol
 	  renderPass                                  // renderPass
 	);
 
-	pipelines[hash(listType, sortTriangles, &pp, gpuPalette, dithering)] = GetContext()->GetShaderCache().createGraphicsPipeline(graphicsPipelineCreateInfo);
+	pipelines[hash(listType, sortTriangles, &pp, gpuPalette, dithering, solidDepth)] = GetContext()->GetShaderCache().createGraphicsPipeline(graphicsPipelineCreateInfo);
 }

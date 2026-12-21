@@ -159,13 +159,13 @@ static void dumpPolys(rend_context& rc, const std::string& path)
 				}
 			}
 			fprintf(f, "%s %zu n %u tex %d addr %06x fmt %u vq %u mip %u | src %u dst %u ua %u ita %u shad %u fog %u filt %u clamp %u%u flip %u%u"
-					" | depth %u cull %u zwd %u | off %u gour %u coltype %u vol %u | x %.0f-%.0f y %.0f-%.0f z %.7g-%.7g alpha %d-%d rgb %d,%d,%d-%d,%d,%d\n",
+					" | depth %u cull %u zwd %u | off %u gour %u coltype %u vol %u | x %.0f-%.0f y %.0f-%.0f z %.7g-%.7g alpha %d-%d rgb %d,%d,%d-%d,%d,%d solid %d\n",
 				name, i, pp.count, pp.pcw.Texture, pp.tcw.TexAddr << 3, pp.tcw.PixelFmt, pp.tcw.VQ_Comp, pp.tcw.MipMapped,
 				pp.tsp.SrcInstr, pp.tsp.DstInstr, pp.tsp.UseAlpha, pp.tsp.IgnoreTexA, pp.tsp.ShadInstr, pp.tsp.FogCtrl, pp.tsp.FilterMode,
 				pp.tsp.ClampU, pp.tsp.ClampV, pp.tsp.FlipU, pp.tsp.FlipV,
 				pp.isp.DepthMode, pp.isp.CullMode, pp.isp.ZWriteDis,
 				pp.pcw.Offset, pp.pcw.Gouraud, pp.pcw.Col_Type, pp.pcw.Volume,
-				x0, x1, y0, y1, z0, z1, a0, a1, c0[0], c0[1], c0[2], c1[0], c1[1], c1[2]);
+				x0, x1, y0, y1, z0, z1, a0, a1, c0[0], c0[1], c0[2], c1[0], c1[1], c1[2], pp.solidDepth);
 		}
 	};
 	for (size_t i = 0; i < rc.render_passes.size(); i++)

@@ -1157,7 +1157,10 @@ static void parseRenderPass(RenderPass& pass, const RenderPass& previousPass, re
 	if (pass.autosort && !perPixel)
 	{
 		if (config::PerStripSorting)
+		{
 			sortPolyParams(ctx.global_param_tr, previousPass.tr_count, pass.tr_count, ctx);
+			markSolidTranslucent(ctx.global_param_tr, previousPass.tr_count, pass.tr_count, ctx);
+		}
 		else
 			sortTriangles(ctx, pass, previousPass);
 	}

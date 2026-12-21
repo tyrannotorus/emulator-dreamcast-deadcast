@@ -386,6 +386,76 @@ void sortPolyParams(std::vector<PolyParam>& polys, int first, int end, rend_cont
 	placeLargestPlane(&polys[first], pp_end, ctx);
 }
 
+//
+// Deadcast: the PowerVR sorts translucent polygons per pixel, so a solid pixel hides whatever is behind it. Sorted by
+// strip, a strip drawn later (its farthest point is nearer) can have parts behind an earlier one: games draw whole
+// characters in this list, textures with a 1-bit alpha for the most part, and the inside of a mouth came over the lips.
+// So a strip that a later one may reach behind (their boxes meet on the screen, and their depths) has the depth of its
+// solid pixels drawn before the list (Drawer::DrawSolidDepth): the depth test then leaves out what they hide. Other
+// strips cost nothing. Pixels neither solid nor empty are still blended in the strips' order.
+//
+void markSolidTranslucent(std::vector<PolyParam>& polys, int first, int end, const rend_context& ctx)
+{
+	struct Extent {
+		float x0 = 1e38f, y0 = 1e38f, z0 = 1e38f, x1 = -1e38f, y1 = -1e38f, z1 = -1e38f;
+		float laterZ0;	// the farthest point of this strip and all after it
+	};
+	static std::vector<Extent> extents;
+	extents.assign(end - first, Extent());
+	float laterZ0 = 1e38f;
+	for (int i = end - 1; i >= first; i--)
+	{
+		const PolyParam& pp = polys[i];
+		Extent& e = extents[i - first];
+		if (pp.count >= 3 && !pp.isNaomi2())
+			for (u32 v = pp.first; v < pp.first + pp.count; v++)
+			{
+				const Vertex& vtx = ctx.verts[v];
+				if (is_vertex_inf(vtx))
+					continue;
+				e.x0 = std::min(e.x0, vtx.x);
+				e.x1 = std::max(e.x1, vtx.x);
+				e.y0 = std::min(e.y0, vtx.y);
+				e.y1 = std::max(e.y1, vtx.y);
+				e.z0 = std::min(e.z0, vtx.z);
+				e.z1 = std::max(e.z1, vtx.z);
+			}
+		laterZ0 = std::min(laterZ0, e.z0);
+		e.laterZ0 = laterZ0;
+	}
+	// can a pixel of the strip hide what is behind it: its alpha 1, and nothing of the background kept then
+	const auto canBeSolid = [&ctx](const PolyParam& pp) {
+		if (pp.count < 3 || pp.isNaomi2() || pp.isp.ZWriteDis || pp.tsp.SrcSelect || pp.tsp.DstSelect
+				|| (pp.tsp.DstInstr != 0 && pp.tsp.DstInstr != 5)		// zero, 1 - source alpha
+				|| pp.tsp.FogCtrl == 3
+				|| (pp.pcw.Texture && pp.tsp.FilterMode > 1 && pp.tcw.MipMapped))	// a trilinear pass
+			return false;
+		if (!pp.tsp.UseAlpha || (pp.pcw.Texture && pp.tsp.ShadInstr < 2))
+			return true;	// the texture's alpha
+		for (u32 v = pp.first; v < pp.first + pp.count; v++)
+			if (ctx.verts[v].col[3] >= 254)
+				return true;
+		return false;
+	};
+	for (int i = first; i < end; i++)
+	{
+		PolyParam& pp = polys[i];
+		pp.solidDepth = false;
+		const Extent& e = extents[i - first];
+		if (e.x0 > e.x1 || !canBeSolid(pp))
+			continue;
+		for (int j = i + 1; j < end && extents[j - first].laterZ0 < e.z1; j++)
+		{
+			const Extent& later = extents[j - first];
+			if (later.z0 < e.z1 && later.x0 < e.x1 && e.x0 < later.x1 && later.y0 < e.y1 && e.y0 < later.y1)
+			{
+				pp.solidDepth = true;
+				break;
+			}
+		}
+	}
+}
+
 void getRegionTileAddrAndSize(u32& address, u32& size)
 {
 	address = REGION_BASE;
@@ -650,6 +720,7 @@ void makePrimRestartIndex(std::vector<PolyParam>& polys, int first, int end, boo
 			ctx.idx.push_back(~0);
 			dupe_next_vtx = poly->isp.CullMode >= 2 && poly->isp.CullMode != last_poly->isp.CullMode;
 			first_index = last_poly->first;
+			last_poly->solidDepth |= poly->solidDepth;
 		}
 		else
 		{
@@ -746,6 +817,7 @@ void makeIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, re
 			}
 			dupe_next_vtx = true;
 			first_index = last_poly->first;
+			last_poly->solidDepth |= poly->solidDepth;
 		}
 		else
 		{

@@ -5,6 +5,7 @@
 // into each pipeline as the preprocessor did. With VDEPTH (DIV_POS_Z 0 only) it writes no depth: the vertex
 // shader's is the depth, and the GPU can test it before shading (a shader that writes depth is tested after it,
 // hidden fragments shaded in full). Its own SPIR-V: a write behind a constant still declares DepthReplacing.
+// With SOLID_DEPTH, only the pixels that hide what is behind them, for their depth (Drawer::DrawSolidDepth).
 #if pp_Gouraud == 0
 #define INTERPOLATION flat
 #else
@@ -189,6 +190,13 @@ void main()
 			discard;
 		color.a = 1.0;
 	}
+
+#ifdef SOLID_DEPTH
+	// 254: games' own full alpha is often that
+	if (color.a < 253.5 / 255.0)
+		discard;
+	color = vec4(0.0);
+#endif
 
 #ifndef VDEPTH
 	highp float w = DIV_POS_Z ? 100000.0 / vtx_uv.z : 100000.0 * vtx_uv.z;
