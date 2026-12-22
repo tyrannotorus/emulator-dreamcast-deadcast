@@ -24,6 +24,8 @@ layout (location = 4) in vec3         in_normal;
 layout (location = 0) INTERPOLATION out highp vec4 vtx_base;
 layout (location = 1) INTERPOLATION out highp vec4 vtx_offs;
 layout (location = 2) out highp vec3 vtx_uv;
+invariant gl_Position;	// Deadcast: as poly.vert's
+invariant vtx_uv;
 
 void wDivide(inout vec4 vpos)
 {

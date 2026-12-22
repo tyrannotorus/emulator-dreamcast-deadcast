@@ -211,6 +211,9 @@ void main()
 	w += lift;
 #endif
 	gl_FragDepth = log2(1.0 + max(w, -0.999999)) / 34.0;
+#ifdef SOLID_DEPTH
+	gl_FragDepth -= 1.0 / 1048576.0;	// a hair under the polygon's own depth, which another shader computes
+#endif
 #endif
 
 	if (DITHERING)

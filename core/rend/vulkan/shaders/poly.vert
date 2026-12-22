@@ -20,6 +20,9 @@ layout (location = 3) in mediump vec2 in_uv;
 layout (location = 0) INTERPOLATION out highp vec4 vtx_base;
 layout (location = 1) INTERPOLATION out highp vec4 vtx_offs;
 layout (location = 2) out highp vec3 vtx_uv;
+// Deadcast: computed alike in every pipeline, so a second pass meets the first's coverage and depth exactly
+invariant gl_Position;
+invariant vtx_uv;
 
 void main()
 {
