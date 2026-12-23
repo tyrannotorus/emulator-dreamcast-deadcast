@@ -143,7 +143,7 @@ const std::vector<Control> Controls {
 	{ DC_BTN_START, "Start" }, { DC_AXIS_LT, "L Trigger" }, { DC_AXIS_RT, "R Trigger" },
 	{ EMU_BTN_SAVESTATE, "Save State" }, { EMU_BTN_LOADSTATE, "Load State" }, { EMU_BTN_SCREENSHOT, "Screenshot" },
 	{ EMU_BTN_DPAD_STICK, "Swap D-Pad", "In game, makes the d-pad the analog stick, and the d-pad again." },
-	{ EMU_BTN_FFORWARD, "Fast Forward", "In game, turns fast forward on, and off again." },
+	{ EMU_BTN_FFORWARD, "Fast Forward", "In game, up to 200% speed without sound, and back." },
 };
 
 // the handheld's pad (not SDL's keyboard)

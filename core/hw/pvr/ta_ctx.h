@@ -418,6 +418,8 @@ TA_context *tactx_Alloc();
 
 void SetCurrentTARC(u32 addr);
 bool QueueRender(TA_context* ctx);
+// Deadcast: whether fast forward leaves this frame undrawn (ta_ctx.cpp)
+bool fastForwardSkips();
 TA_context* DequeueRender();
 void FinishRender(TA_context* ctx);
 void ReleaseRender(TA_context* ctx);

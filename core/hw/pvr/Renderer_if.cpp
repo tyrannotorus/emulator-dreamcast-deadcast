@@ -759,8 +759,10 @@ int rend_end_render(int tag, int cycles, int jitter, void *arg)
 
 void rend_vblank()
 {
-	if (config::EmulateFramebuffer
+	if ((config::EmulateFramebuffer
 			|| (!render_called && fb_dirty && FB_R_CTRL.fb_enable))
+			// Deadcast: left out by fast forward, it stays dirty: drawn at a later vblank
+			&& !fastForwardSkips())
 	{
 		if (rend_is_enabled())
 		{

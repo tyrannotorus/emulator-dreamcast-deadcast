@@ -26,6 +26,7 @@ namespace aica { extern u32 aicaStatReads, aicaStatWrites, aicaStatMeets; extern
 #include <cstring>
 #include <cerrno>
 #include <pthread.h>
+#include <thread>
 #include <time.h>
 
 #ifdef TEST_AUTOMATION
@@ -423,6 +424,42 @@ static void perfVblank()
 	skipped = fskip;
 }
 
+// Deadcast: fast forward runs at FastForwardSpeed times the console's speed at most: at each vblank the SH4's
+// thread waits until real time has caught up with the emulated time since the last one, divided by it. (Nothing
+// else holds it back then: no audio is output, and QueueRender draws only what the screen can show.)
+static void fastForwardLimit()
+{
+	using Clock = std::chrono::steady_clock;
+	constexpr int FastForwardSpeed = 2;
+	static bool active;
+	static Clock::time_point due;
+	static u64 lastCycles;
+
+	if (!settings.input.fastForwardMode)
+	{
+		active = false;
+		return;
+	}
+	const u64 cycles = sh4_sched_now64();
+	const auto now = Clock::now();
+	const u64 elapsed = cycles - lastCycles;
+	lastCycles = cycles;
+	// just turned on, or the clock moved (a state loaded): timed from here
+	if (!active || elapsed > SH4_MAIN_CLOCK / 10)
+	{
+		active = true;
+		due = now;
+		return;
+	}
+	const std::chrono::nanoseconds frame(elapsed * 1'000'000'000ull / SH4_MAIN_CLOCK / FastForwardSpeed);
+	due += frame;
+	if (due > now)
+		std::this_thread::sleep_until(due);
+	else if (now - due > frame)
+		// slower than the limit: the time lost is not made up by running over it
+		due = now - frame;
+}
+
 static u32 lightgun_line = 0xffff;
 static u32 lightgun_hpos;
 static bool maple_int_pending;
@@ -549,6 +586,7 @@ static int spg_line_sched(int tag, int cycles, int jitter, void *arg)
 				SPG_STATUS.fieldnum = 0;
 
 			rend_vblank();
+			fastForwardLimit();
 			if (perfEnabled)
 				perfVblank();
 
