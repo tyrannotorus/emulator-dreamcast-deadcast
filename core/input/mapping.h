@@ -157,6 +157,7 @@ public:
 		dead_zone = other.dead_zone;
 		saturation = other.saturation;
 		rumblePower = other.rumblePower;
+		triggers = other.triggers;
 		for (int port = 0; port < 4; port++)
 		{
 			axes[port] = other.axes[port];

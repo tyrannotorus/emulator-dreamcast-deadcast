@@ -256,6 +256,8 @@ void saveControlsAsDefault()
 		return;
 	if (gamepad->isPerGameMapping())
 		gamepad->setPerGameMapping(false);
+	// written even if saved already: that was to the game's own file
+	gamepad->get_input_mapping()->set_dirty();
 	gamepad->save_mapping();
 }
 
