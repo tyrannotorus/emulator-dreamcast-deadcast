@@ -135,6 +135,8 @@ public:
 	void clearAxisMapping(u32 port, DreamcastKey key);
 
 	void setPerGameMapping(bool enabled);
+	// Deadcast: the mapping saved as the game's own and as the default, for the games without their own
+	void saveMappingAsDefault(int system = settings.platform.system);
 	bool isPerGameMapping() const { return perGameMapping; }
 
 	//! The axis value which causes a button activation (for axis to button mapping) (inclusive)

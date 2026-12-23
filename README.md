@@ -125,4 +125,5 @@ the emulator, asks for that restart first. The menu shows whether the Brick is c
 network. Only the Dreamcast's controls and SELECT are mapped at first: SELECT swaps the d-pad between the
 Dreamcast's d-pad (at first) and its analog stick, for games that only read the stick. Save State, Load State,
 Screenshot and Fast Forward have no button until one is set in Controls. There, A on a control clears it, and A on
-an empty one waits for the button to set. Changes are the game's own; Save as default uses them for all games.
+an empty one waits for the button to set. Changes are the game's own; Save as default
+keeps them for the game and makes them the default for games without their own.

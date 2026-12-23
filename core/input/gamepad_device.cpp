@@ -709,6 +709,25 @@ void GamepadDevice::save_mapping(int system /* = settings.platform.system */)
 	InputMapping::SaveMapping(filename, input_mapper);
 }
 
+void GamepadDevice::saveMappingAsDefault(int system /* = settings.platform.system */)
+{
+	if (!input_mapper)
+		return;
+	// a copy: the game's next change is not the default's
+	auto defaults = std::make_shared<InputMapping>(*input_mapper);
+	if (!settings.content.gameId.empty())
+	{
+		if (!perGameMapping)
+			setPerGameMapping(true);
+		input_mapper->set_dirty();
+		save_mapping(system);
+	}
+	else
+		input_mapper = defaults;
+	defaults->set_dirty();
+	InputMapping::SaveMapping(make_mapping_filename(instanceMapping, system, false), defaults);
+}
+
 void GamepadDevice::setPerGameMapping(bool enabled)
 {
 	perGameMapping = enabled;

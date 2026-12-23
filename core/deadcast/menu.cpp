@@ -248,17 +248,12 @@ void unbind(DreamcastKey key)
 	gamepad->save_mapping();
 }
 
-// the game's controls as the defaults for every game: its own file gone, the game then follows them
+// the controls saved for this game and as the defaults, for the games without their own
 void saveControlsAsDefault()
 {
 	std::shared_ptr<GamepadDevice> gamepad = pad();
-	if (gamepad == nullptr)
-		return;
-	if (gamepad->isPerGameMapping())
-		gamepad->setPerGameMapping(false);
-	// written even if saved already: that was to the game's own file
-	gamepad->get_input_mapping()->set_dirty();
-	gamepad->save_mapping();
+	if (gamepad != nullptr)
+		gamepad->saveMappingAsDefault();
 }
 
 // the game's name as NextUI shows the file it started
@@ -309,7 +304,7 @@ Screen bindingsScreen()
 		screen.items.push_back(std::move(item));
 	}
 	if (!settings.content.gameId.empty())
-		screen.items.push_back(ui::saveAsDefaultEntry("Use these controls for all games.", saveControlsAsDefault));
+		screen.items.push_back(ui::saveAsDefaultEntry("For this game, and games without their own.", saveControlsAsDefault));
 	refreshBindings(screen);
 	return screen;
 }
