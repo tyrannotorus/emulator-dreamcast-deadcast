@@ -5,6 +5,8 @@
 #include "serialize.h"
 #include "stdclass.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <mutex>
 #include <vector>
@@ -47,6 +49,23 @@ void SetCurrentTARC(u32 addr)
 static TA_context* rqueue;
 static cResetEvent frame_finished;
 
+// Deadcast: in fast forward, frames are drawn at the screen's 60 a second at most: more would wait for its vblanks,
+// and hold emulation to its rate
+bool fastForwardSkips()
+{
+	using Clock = std::chrono::steady_clock;
+	constexpr std::chrono::microseconds Frame(16'667), Early(2'000);
+	static Clock::time_point next;
+
+	if (!settings.input.fastForwardMode)
+		return false;
+	const auto now = Clock::now();
+	if (now + Early < next)
+		return true;
+	next = std::max(next + Frame, now);
+	return false;
+}
+
 bool QueueRender(TA_context* ctx)
 {
 	verify(ctx != 0);
@@ -71,6 +90,8 @@ bool QueueRender(TA_context* ctx)
 			skipFrame = true;
 			lagSkips++;
 		}
+		else if (!ctx->rend.isRTT && settings.input.fastForwardMode && (rqueue != nullptr || fastForwardSkips()))
+			skipFrame = true;
 		else if (config::ThreadedRendering && rqueue != nullptr)
 			// The previous render hasn't completed yet so we wait.
 			// Deadcast: whatever the frame skip: a frame is dropped only by the lag above (emulation more than
