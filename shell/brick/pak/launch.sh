@@ -36,22 +36,23 @@ export HOME="$DEADCAST_HOME"
 mkdir -p "$DEADCAST_HOME/mappings" "$PAK_DIR/bios"
 export DEADCAST_BIOS_PATH="$PAK_DIR/bios:$BIOS_PATH/DC"
 
-# The default settings and controls, on the first run. Flycast names a mapping after the pad: the Brick's
-# controls appear as an Xbox 360 pad, the H700's as ANBERNIC-keys.
+# The default settings, on the first run. The default controls are read from the pak's mappings/ (Flycast names a
+# mapping after the pad: the Brick's controls appear as an Xbox 360 pad, the H700's as ANBERNIC-keys) while
+# DEADCAST_HOME/mappings has none saved.
 if [ ! -f "$DEADCAST_HOME/emu.cfg" ]; then
 	cp "$PAK_DIR/config/emu.cfg" "$DEADCAST_HOME/emu.cfg"
 fi
-case "$PLATFORM" in
-tg5040) MAPPING="SDL_Xbox 360 Controller.cfg" ;;
-h700) MAPPING="SDL_ANBERNIC-keys.cfg" ;;
-*)
-	echo "Deadcast: not for PLATFORM=$PLATFORM"
-	exit 1
-	;;
-esac
-if [ ! -f "$DEADCAST_HOME/mappings/$MAPPING" ]; then
-	cp "$PAK_DIR/config/$MAPPING" "$DEADCAST_HOME/mappings/$MAPPING"
-fi
+# Up to 1.3.3 they were copied to DEADCAST_HOME/mappings, where a copy hides the pak's: deleted if its controls are
+# still the ones copied (by their checksum). Controls saved as the default since have another mapping_name.
+for COPY in "$DEADCAST_HOME/mappings/SDL_Xbox 360 Controller.cfg" "$DEADCAST_HOME/mappings/SDL_ANBERNIC-keys.cfg"; do
+	[ -f "$COPY" ] && grep -qE '^mapping_name = Deadcast (Brick|H700)' "$COPY" || continue
+	case "$(sed -n 's/^bind[0-9]* = //p' "$COPY" | tr -d '\r' | LC_ALL=C sort | sha256sum)" in
+	e9982b39ec5b61f578d599748012d2ca35d972496033808ed4133a7361c730e7* | \
+	c16a9ba5b3bf973b0e0a39d84819fd4acf81f9e2ab702476ffa0097fe6b2058e*)
+		rm "$COPY" && echo "Deadcast: $COPY deleted: the pak's default controls are used"
+		;;
+	esac
+done
 # For the menu: the game's name
 export DEADCAST_ROM="$ROM"
 

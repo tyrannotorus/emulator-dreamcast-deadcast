@@ -258,8 +258,10 @@ public:
 	bool is_dirty() const { return dirty; }
 
 	static std::shared_ptr<InputMapping> LoadMapping(const std::string& name);
-	static void SaveMapping(const std::string& name, const std::shared_ptr<InputMapping>& mapping);
+	static bool SaveMapping(const std::string& name, const std::shared_ptr<InputMapping>& mapping);
 	static void DeleteMapping(const std::string& name);
+	// Deadcast: every saved mapping (.cfg) whose file name starts with prefix deleted, but the one named keep
+	static bool DeleteMappings(const std::string& prefix, const std::string& keep);
 
 	static void ClearMappings();
 

@@ -709,23 +709,26 @@ void GamepadDevice::save_mapping(int system /* = settings.platform.system */)
 	InputMapping::SaveMapping(filename, input_mapper);
 }
 
-void GamepadDevice::saveMappingAsDefault(int system /* = settings.platform.system */)
+bool GamepadDevice::saveMappingAsDefault(int system /* = settings.platform.system */)
 {
 	if (!input_mapper)
-		return;
-	// a copy: the game's next change is not the default's
+		return false;
 	auto defaults = std::make_shared<InputMapping>(*input_mapper);
-	if (!settings.content.gameId.empty())
-	{
-		if (!perGameMapping)
-			setPerGameMapping(true);
-		input_mapper->set_dirty();
-		save_mapping(system);
-	}
-	else
-		input_mapper = defaults;
+	// not the name of the pak's defaults: launch.sh deletes copies of those
+	defaults->name = "Saved as default";
 	defaults->set_dirty();
-	InputMapping::SaveMapping(make_mapping_filename(instanceMapping, system, false), defaults);
+	if (!InputMapping::SaveMapping(make_mapping_filename(instanceMapping, system, false), defaults))
+		return false;
+	input_mapper = defaults;
+	perGameMapping = false;
+	bool deleted = true;
+	for (bool instance : { false, true })
+	{
+		std::string prefix = make_mapping_filename(instance, DC_PLATFORM_DREAMCAST, false);
+		prefix.replace(prefix.size() - 4, 4, "_");	// .cfg
+		deleted = InputMapping::DeleteMappings(prefix, make_mapping_filename(instance, DC_PLATFORM_NAOMI, false)) && deleted;
+	}
+	return deleted;
 }
 
 void GamepadDevice::setPerGameMapping(bool enabled)

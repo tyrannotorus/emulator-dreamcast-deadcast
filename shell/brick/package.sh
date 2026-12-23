@@ -10,9 +10,10 @@ PAK=build-brick/DC-DEADCAST.pak
 VKDRIVER=build-h700/libvulkan_malisx2.so
 [ -f "$VKDRIVER" ] || { echo "package: $VKDRIVER missing (shell/h700/build.sh)"; exit 2; }
 rm -rf "$PAK"
-mkdir -p "$PAK/config" "$PAK/licenses" "$PAK/bios" "$PAK/lib"
+mkdir -p "$PAK/config" "$PAK/mappings" "$PAK/licenses" "$PAK/bios" "$PAK/lib"
 cp shell/brick/pak/launch.sh pak.json "$PAK/"
 cp shell/brick/pak/config/* "$PAK/config/"
+cp shell/brick/pak/mappings/* "$PAK/mappings/"
 llvm-strip -o "$PAK/deadcast" "$EXE"
 chmod +x "$PAK/launch.sh" "$PAK/deadcast"
 cp LICENSE "$PAK/licenses/flycast-GPL-2.0.txt"

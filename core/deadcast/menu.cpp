@@ -248,12 +248,12 @@ void unbind(DreamcastKey key)
 	gamepad->save_mapping();
 }
 
-// the controls saved for this game and as the defaults, for the games without their own
+// the controls as the defaults for every game, none keeping its own
 void saveControlsAsDefault()
 {
 	std::shared_ptr<GamepadDevice> gamepad = pad();
-	if (gamepad != nullptr)
-		gamepad->saveMappingAsDefault();
+	if (gamepad == nullptr || !gamepad->saveMappingAsDefault())
+		ui::message("Not saved for every game.");
 }
 
 // the game's name as NextUI shows the file it started
@@ -304,7 +304,7 @@ Screen bindingsScreen()
 		screen.items.push_back(std::move(item));
 	}
 	if (!settings.content.gameId.empty())
-		screen.items.push_back(ui::saveAsDefaultEntry("For this game, and games without their own.", saveControlsAsDefault));
+		screen.items.push_back(ui::saveAsDefaultEntry("Use these controls for every game.", saveControlsAsDefault));
 	refreshBindings(screen);
 	return screen;
 }
@@ -657,9 +657,10 @@ ui::Host host()
 	}
 	host.version = "Deadcast " DEADCAST_VERSION;
 	host.emulatorSettings = liveSettings();
-	// a page's settings, as the game has them, kept for it and the defaults for the games without their own
+	// a page's settings, as the game has them, the defaults for every game, none keeping its own; written once
 	if (config::Settings::instance().hasPerGameConfig())
 		host.saveAsDefault = [](const options::Page& page) {
+			config::setAutoSave(false);
 			for (const options::Setting& setting : page.settings)
 			{
 				const rows::Bound o = rows::option(setting);
@@ -668,6 +669,7 @@ ui::Host host()
 				else
 					o.number->saveDefault();
 			}
+			config::setAutoSave(true);
 		};
 	host.pages = ownPages([] { ui::push(bindingsScreen()); }, [] { ui::push(localMultiplayerScreen()); });
 	return host;

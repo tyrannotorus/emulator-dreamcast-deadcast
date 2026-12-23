@@ -1037,10 +1037,11 @@ bool InputMapping::save(const std::string& name)
 	return true;
 }
 
-void InputMapping::SaveMapping(const std::string& name, const std::shared_ptr<InputMapping>& mapping)
+bool InputMapping::SaveMapping(const std::string& name, const std::shared_ptr<InputMapping>& mapping)
 {
-	mapping->save(name);
+	const bool saved = mapping->save(name);
 	InputMapping::loaded_mappings[name] = mapping;
+	return saved;
 }
 
 void InputMapping::DeleteMapping(const std::string& name)
@@ -1059,6 +1060,32 @@ void InputMapping::DeleteMapping(const std::string& name)
 		}
 	}
 	nowide::remove(get_writable_config_path(std::string("mappings/") + name).c_str());
+}
+
+bool InputMapping::DeleteMappings(const std::string& prefix, const std::string& keep)
+{
+	bool deleted = true;
+	try
+	{
+		for (const hostfs::FileInfo& file : hostfs::storage().listContent(get_writable_config_path("mappings/")))
+		{
+			if (file.isDirectory || file.name == keep || file.name.compare(0, prefix.size(), prefix) != 0
+					|| get_file_extension(file.name) != "cfg")
+				continue;
+			loaded_mappings.erase(file.name);
+			if (nowide::remove(file.path.c_str()) != 0)
+			{
+				WARN_LOG(INPUT, "Cannot delete controller mapping %s: %s", file.path.c_str(), strerror(errno));
+				deleted = false;
+			}
+		}
+	}
+	catch (const hostfs::StorageException& e)
+	{
+		WARN_LOG(INPUT, "Cannot delete controller mappings: %s", e.what());
+		deleted = false;
+	}
+	return deleted;
 }
 
 std::vector<std::string> InputMapping::strSplit(const std::string str, char c, size_t maxsplit)

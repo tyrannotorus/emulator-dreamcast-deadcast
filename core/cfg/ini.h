@@ -42,6 +42,8 @@ public:
 	void clearTransient(const std::string& section, const std::string& name);
 	void deleteSection(const std::string& section);
 	void deleteEntry(const std::string& section, const std::string& name);
+	// Deadcast: the entry deleted from every section that has it
+	void deleteEntry(const std::string& name);
 
 	template<typename T>
 	void set(const std::string& section, const std::string& entry, T value, bool transient = false) {
