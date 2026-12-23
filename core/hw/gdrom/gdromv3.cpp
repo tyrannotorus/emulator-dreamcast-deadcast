@@ -1,3 +1,4 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-12-15: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
 /*
 	gdrom, v3
 	Overly complex implementation of a very ugly device

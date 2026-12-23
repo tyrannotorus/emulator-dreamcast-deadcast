@@ -1,3 +1,4 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-10-30: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
 #version 450
 // Deadcast: the quads' vertex shader (the frame to the screen, the overlays), compiled to SPIR-V by the
 // build once for each ROTATE (0, 1)

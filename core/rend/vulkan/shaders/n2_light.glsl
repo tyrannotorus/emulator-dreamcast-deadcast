@@ -1,3 +1,5 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-10-30: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+//
 // Deadcast: Naomi 2's lighting, included by poly_n2.vert
 layout (std140, set = 1, binding = 2) uniform N2VertexShaderUniforms
 {

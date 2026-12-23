@@ -1,3 +1,5 @@
+# From Flycast, changed for Deadcast by tyrannotorus since 2026-10-30: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+# Changes: Copyright 2026 tyrannotorus
 target_compile_definitions(${PROJECT_NAME} PRIVATE USE_VULKAN HAVE_VULKAN)
 
 target_sources(${PROJECT_NAME} PRIVATE

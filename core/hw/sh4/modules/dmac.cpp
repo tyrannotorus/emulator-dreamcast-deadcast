@@ -1,3 +1,4 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-11-01: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
 /*
 	DMAC is not really emulated on nullDC. We just fake the dmas ;p
 		Dreamcast uses sh4's dmac in ddt mode to multiplex ch0 and ch2 for dma access.

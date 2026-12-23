@@ -1,3 +1,5 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-10-30: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+// Changes: Copyright 2026 tyrannotorus
 #include "addrspace.h"
 #include "hw/aica/aica_if.h"
 #include "hw/pvr/pvr_mem.h"

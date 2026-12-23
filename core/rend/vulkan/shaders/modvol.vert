@@ -1,3 +1,4 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-10-30: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
 #version 450
 // Deadcast: the modifier volumes' vertex shader, compiled to SPIR-V by the build once for each DIV_POS_Z (0, 1)
 layout (std140, set = 0, binding = 0) uniform VertexShaderUniforms

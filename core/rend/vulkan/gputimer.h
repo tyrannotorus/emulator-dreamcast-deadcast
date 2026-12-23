@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2026 tyrannotorus, from Deadcast (built on Flycast): https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+//
 // Deadcast: the GPU's time over a submission's work, from two bottom-of-pipe timestamps around it, read
 // back once its fence has signalled; a pair of queries per frame in flight. Only with DEADCAST_PERF.
 #pragma once

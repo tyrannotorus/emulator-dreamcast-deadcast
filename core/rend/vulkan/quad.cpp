@@ -1,3 +1,4 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-12-14: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
 /*
     Created on: Nov 7, 2019
 
