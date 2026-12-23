@@ -899,8 +899,8 @@ void loadGameSpecificSettings()
 
 	// Reload per-game settings
 	config::Settings::instance().load(true);
-	// Deadcast: every change in Options is the game's own (its section of emu.cfg: what differs from the defaults); Save as
-	// default puts a page's in the defaults (deadcast/menu.cpp)
+	// Deadcast: every change in Options is the game's own (its section of emu.cfg: what was changed for it); Save as
+	// default keeps a page's for the game and puts them in the defaults (deadcast/menu.cpp)
 	if (!settings.content.gameId.empty())
 		config::Settings::instance().setPerGameConfig(true);
 

@@ -150,12 +150,10 @@ public:
 		{
 			// Deadcast: against emu.cfg's value, else the default: read with this value as its fallback, a setting
 			// emu.cfg does not have always looked the same, and a game's own change of it was dropped
-			if (value == (hasEntry(section, name) ? doLoad(section, name) : defaultValue))
-			{
-				// delete existing per-game option if any
-				deleteEntry(settings.gameId, section + "." + name);
+			// A game's own value stays its own, the same as the default or not: the default may change (saveDefault)
+			if (!hasEntry(settings.gameId, section + "." + name)
+					&& value == (hasEntry(section, name) ? doLoad(section, name) : defaultValue))
 				return;
-			}
 		}
 		if (PerGameOption && settings.hasPerGameConfig())
 			doSave(settings.gameId, section + "." + name);
@@ -165,15 +163,15 @@ public:
 
 	T& get() { return value; }
 	void set(T v) { value = v; }
-	// Deadcast: the value as the default for every game ([section] in emu.cfg), the game's own copy dropped; an option the
-	// game overrides keeps the default as it is
+	// Deadcast: the value kept as the game's own and as the default ([section] in emu.cfg), for the games without their
+	// own; an option the game overrides keeps the default as it is
 	void saveDefault() const
 	{
 		if (overridden)
 			return;
 		doSave(section, name);
-		if (settings.hasPerGameConfig())
-			deleteEntry(settings.gameId, section + "." + name);
+		if (PerGameOption && settings.hasPerGameConfig())
+			doSave(settings.gameId, section + "." + name);
 	}
 	// Deadcast: the option's emu.cfg section and key, and its default
 	const std::string& getSection() const { return section; }
