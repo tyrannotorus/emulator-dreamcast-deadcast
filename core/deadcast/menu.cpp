@@ -657,7 +657,7 @@ ui::Host host()
 	}
 	host.version = "Deadcast " DEADCAST_VERSION;
 	host.emulatorSettings = liveSettings();
-	// a page's settings, as the game has them, the defaults for every game
+	// a page's settings, as the game has them, kept for it and the defaults for the games without their own
 	if (config::Settings::instance().hasPerGameConfig())
 		host.saveAsDefault = [](const options::Page& page) {
 			for (const options::Setting& setting : page.settings)
