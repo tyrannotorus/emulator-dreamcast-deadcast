@@ -122,6 +122,7 @@ Controls and Local Multiplayer (each setting is saved as it changes), or the mod
 every recomp module: download, update, delete. Updating the module being played says it requires a restart, and A restarts the game in the new version. Going back from Options with another core picked asks to restart: Okay starts the game again in
 it, Cancel puts the core back. Each core's options can be set from either core; Local Multiplayer, which plays in
 the emulator, asks for that restart first. The menu shows whether the Brick is connected to a
-network. FN2 saves a state, FN1 loads it and L2 takes a screenshot. SELECT swaps the d-pad between the
-Dreamcast's d-pad (at first) and its analog stick, for games that only read the stick. Controls remaps
-them all and the Dreamcast's buttons.
+network. Only the Dreamcast's controls and SELECT are mapped at first: SELECT swaps the d-pad between the
+Dreamcast's d-pad (at first) and its analog stick, for games that only read the stick. Save State, Load State,
+Screenshot and Fast Forward have no button until one is set in Controls. There, A on a control clears it, and A on
+an empty one waits for the button to set. Changes are the game's own; Save as default uses them for all games.

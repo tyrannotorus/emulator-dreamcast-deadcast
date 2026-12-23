@@ -143,10 +143,7 @@ const std::vector<Control> Controls {
 	{ DC_BTN_START, "Start" }, { DC_AXIS_LT, "L Trigger" }, { DC_AXIS_RT, "R Trigger" },
 	{ EMU_BTN_SAVESTATE, "Save State" }, { EMU_BTN_LOADSTATE, "Load State" }, { EMU_BTN_SCREENSHOT, "Screenshot" },
 	{ EMU_BTN_DPAD_STICK, "Swap D-Pad", "In game, makes the d-pad the analog stick, and the d-pad again." },
-};
-// in the mapping but not listed (R2): a control bound in Controls is taken from it too
-const std::vector<Control> Unlisted {
-	{ EMU_BTN_FFORWARD, "Fast Forward" },
+	{ EMU_BTN_FFORWARD, "Fast Forward", "In game, turns fast forward on, and off again." },
 };
 
 // the handheld's pad (not SDL's keyboard)
@@ -222,16 +219,15 @@ void bind(DreamcastKey key, const InputMapping::InputDef& input)
 	if (gamepad == nullptr)
 		return;
 	std::shared_ptr<InputMapping> mapping = changing(*gamepad);
-	for (const std::vector<Control> *list : { &Controls, &Unlisted })
-		for (const Control& control : *list)
-		{
-			if (control.key == key)
-				continue;
-			if (mapping->get_button_combo(0, control.key).inputs.contains(input))
-				mapping->clear_button(0, control.key);
-			if (input.is_axis() && mapping->get_axis_code(0, control.key) == std::make_pair(input.code, input.type == InputMapping::InputDef::InputType::AXIS_POS))
-				mapping->clear_axis(0, control.key);
-		}
+	for (const Control& control : Controls)
+	{
+		if (control.key == key)
+			continue;
+		if (mapping->get_button_combo(0, control.key).inputs.contains(input))
+			mapping->clear_button(0, control.key);
+		if (input.is_axis() && mapping->get_axis_code(0, control.key) == std::make_pair(input.code, input.type == InputMapping::InputDef::InputType::AXIS_POS))
+			mapping->clear_axis(0, control.key);
+	}
 	mapping->clear_button(0, key);
 	mapping->clear_axis(0, key);
 	if (input.is_axis())
