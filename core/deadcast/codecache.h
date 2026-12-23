@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2026 tyrannotorus, from Deadcast (built on Flycast): https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+//
 // Deadcast: the SH4 blocks a game ran, kept between runs in <disc>.blocks beside its save states. Loading a
 // save state empties the code cache; right after it, each listed block whose SH4 code in RAM is still byte
 // for byte the same is compiled at once, rather than in the game's first seconds. The same blocks, earlier.

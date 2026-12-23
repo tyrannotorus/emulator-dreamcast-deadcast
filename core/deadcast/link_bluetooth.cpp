@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2026 tyrannotorus, from Deadcast (built on Flycast): https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+//
 // The link over Bluetooth (link_core.h). Bluetooth on as NextUI turns it on (its bt_init.sh; off again
 // afterwards if it was off), each Brick visible and, now and then for a few seconds at random, looking
 // for the others nearby (an inquiry). Of two Bricks that found each other, the one with the lower address

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2026 tyrannotorus, from Deadcast (built on Flycast): https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+//
 // Deadcast: the handheld it runs on, from NextUI's $PLATFORM: the TrimUI Brick (tg5040) or an Anbernic H700
 // handheld (h700). The one binary serves both; what differs is asked here.
 #pragma once

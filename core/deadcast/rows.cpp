@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2026 tyrannotorus, from Deadcast (built on Flycast): https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+//
 // Deadcast's settings (rows.h). Not listed: the TV standard and the cable, kept NTSC and VGA for the Brick's screen.
 #include "rows.h"
 #include "discs.h"

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2026 tyrannotorus, from Deadcast (built on Flycast): https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+//
 // Two players on two Bricks: Flycast's netplay hooks, run as lockstep (network/ggpo.cpp), over the link's
 // IP (link.h: USB, Bluetooth). Once linked, both Bricks restart the game from its start as two players,
 // the link's leader as player 1: nothing of either Brick's game is sent, so both start alike from the

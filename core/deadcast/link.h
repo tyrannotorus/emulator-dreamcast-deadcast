@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2026 tyrannotorus, from Deadcast (built on Flycast): https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+//
 // The link between two Bricks for two-player games (Options, Local Multiplayer): the other Brick found, the players' VMUs swapped, the link tested, and IP over the link
 // (dclink0) for the session (deadcast/netplay.h), which both Bricks start by themselves once linked when
 // they play the same game.

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2026 tyrannotorus, from Deadcast (built on Flycast): https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+//
 // Deadcast: a sampling profiler, on with DEADCAST_PROF=<file>. Each thread that registers is interrupted
 // every millisecond of its own CPU time (SIGPROF from a per-thread CPU-time timer), and where it was
 // is noted. profilerDump() writes the samples, with where the executable and the translated SH4 code
