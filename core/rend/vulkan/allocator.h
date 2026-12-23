@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2026 tyrannotorus, from Deadcast (built on Flycast): https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+//
 // Deadcast: the Vulkan renderer's device memory. The Brick's GPU (PowerVR GE8300) shares one heap with the
 // CPU, whose memory types differ only in being host visible, cached or lazily allocated: buffers and
 // images are placed in blocks of one type (32 MB, kept mapped when host visible), first fit, and

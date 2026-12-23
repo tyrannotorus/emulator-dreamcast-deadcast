@@ -1,3 +1,5 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-10-30: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+// Changes: Copyright 2026 tyrannotorus
 /*
 	Tiny cute block manager. Doesn't keep block graphs or anything fancy ...
 	Its based on a simple hashed-lists idea

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2026 tyrannotorus, from Deadcast (built on Flycast): https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+//
 // Deadcast: deadcast_index_bounds (index_bounds.h), in A53 assembly.
 //
 // The minimum over the indices as they are (the restart index, 0xFFFFFFFF, is the largest u32: it never lowers the

@@ -1,3 +1,5 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-10-30: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+// Changes: Copyright 2026 tyrannotorus
 #version 450
 // Deadcast: the polygons' vertex shader, compiled to SPIR-V by the build once for each pp_Gouraud (0, 1)
 // and DIV_POS_Z (0, 1), and once more for each pp_Gouraud with DIV_POS_Z 0 and VDEPTH (vulkan_context.h VertexDepth)

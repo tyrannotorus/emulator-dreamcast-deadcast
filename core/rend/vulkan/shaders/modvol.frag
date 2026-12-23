@@ -1,3 +1,4 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-10-30: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
 #version 450
 // Deadcast: the modifier volumes' fragment shader, compiled to SPIR-V by the build once for each DIV_POS_Z (0, 1),
 // and with VDEPTH (DIV_POS_Z 0): no depth written, the vertex shader's is the depth (poly.frag)

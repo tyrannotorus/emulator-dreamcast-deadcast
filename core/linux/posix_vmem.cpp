@@ -1,3 +1,5 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-10-30: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+// Changes: Copyright 2026 tyrannotorus
 
 // Implementation of the vmem related function for POSIX-like platforms.
 // There's some minimal amount of platform specific hacks to support

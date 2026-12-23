@@ -1,3 +1,4 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-10-31: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
 /*
 	Dreamcast 'area 0' emulation
 	Pretty much all peripheral registers are mapped here

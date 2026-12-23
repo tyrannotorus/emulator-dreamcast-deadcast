@@ -1,3 +1,5 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-10-30: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+// Changes: Copyright 2026 tyrannotorus
 #version 450
 // Deadcast: Naomi 2's polygons' vertex shader, compiled to SPIR-V by the build once for each pp_Gouraud
 // (0, 1) and pp_Texture (0, 1), with VDEPTH and without (poly.vert)
