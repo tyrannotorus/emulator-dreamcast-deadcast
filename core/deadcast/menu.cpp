@@ -1,4 +1,5 @@
 #include "menu.h"
+#include "codecache.h"
 #include "device.h"
 #include "discs.h"
 #include "link.h"
@@ -125,6 +126,10 @@ options::Store liveSettings()
 			{
 				o.number->set(value);
 				o.number->save();
+				// SH-4 CPU Frequency: from now on (the game is stopped under the menu); a two-player session keeps the
+				// console's (emulator.cpp)
+				if (o.number == &config::Sh4Clock && !config::GGPOEnable)
+					codecache::recompile();
 			}
 		},
 	};
