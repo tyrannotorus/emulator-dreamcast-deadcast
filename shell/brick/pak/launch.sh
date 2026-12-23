@@ -75,9 +75,9 @@ sh "$SYSTEM_PATH/bin/governor.sh" auto
 [ "$PLATFORM" = h700 ] && FB_GEOMETRY="$(fbset | sed -n 's/^[[:space:]]*geometry //p')"
 
 echo "Deadcast: $DISC"
-# exit 86: the game's other core chosen in Options (Emulator or its recomp module): started again,
-# deadcast hosting the module when that is the core (ui/src/host.h); a few times at most
-for run in 1 2 3 4 5; do
+# exit 86: the game's other core chosen in Options (Emulator or its recomp module): started again, deadcast hosting the
+# module when that is the core (ui/src/host.h), as often as the player switches (each exit 86 is a press in a menu)
+while :; do
 	"$PAK_DIR/deadcast" "$DISC"
 	code=$?
 	echo "Deadcast: deadcast exited with $code"
