@@ -84,6 +84,7 @@ struct State
 	std::vector<u8> frame;			// the game's, when the menu opened (a saved state's picture)
 	int frameWidth = 0;
 	int frameHeight = 0;
+	int sh4Clock = 0;				// the SH4's, when the menu opened
 	int slot = 0;
 	int previewSlot = -1;			// the slot shown in the preview
 	bool stateExists = false;
@@ -126,10 +127,6 @@ options::Store liveSettings()
 			{
 				o.number->set(value);
 				o.number->save();
-				// SH-4 CPU Frequency: from now on (the game is stopped under the menu); a two-player session keeps the
-				// console's (emulator.cpp)
-				if (o.number == &config::Sh4Clock && !config::GGPOEnable)
-					codecache::recompile();
 			}
 		},
 	};
@@ -819,6 +816,7 @@ bool openWith(Screen first)
 	grabFrame();
 	// what the driver compiled since, kept now: never at exit, where a write can be cut short
 	shaders::save();
+	st.sh4Clock = config::Sh4Clock;
 	st.previewSlot = -1;
 	st.awaiting = EMU_BTN_NONE;
 	st.link = false;
@@ -1000,6 +998,9 @@ Result frame()
 	st.preview.clear();
 	st.biosFile.clear();
 	discs::menuClosed(result == ui::Result::Resume);
+	// SH-4 CPU Frequency: for the blocks compiled already too, once, as the game goes on
+	if (result == ui::Result::Resume && config::Sh4Clock != st.sh4Clock)
+		codecache::recompile();
 	switch (result)
 	{
 	case ui::Result::Quit:
