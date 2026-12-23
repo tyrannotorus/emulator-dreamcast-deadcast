@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2026 tyrannotorus, from Deadcast (built on Flycast): https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+//
 // The link's core (link_core.h), the same over every transport: the leader's commands (hello, pings,
 // the test, IP up and down), the follower's answers, IP over the link (dclink0) and the status the menu
 // shows.

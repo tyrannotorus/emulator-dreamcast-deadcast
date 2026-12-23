@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2026 tyrannotorus, from Deadcast (built on Flycast): https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+//
 // The link over USB (link_core.h): the other Brick's function found on a host port and led through
 // usbfs, or this Brick's function (FunctionFS, next to adbd's in g1) followed from the bottom port; the
 // bottom port's role settled between the two Bricks when they are cabled bottom to bottom.

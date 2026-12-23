@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2026 tyrannotorus, from Deadcast (built on Flycast): https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+//
 // Deadcast: the SH4's MMU address space mapped into the host's. Each ASID gets a 4 GB window of host
 // address space (16 windows, the least recently used one reassigned) where RAM pages are mapped at
 // their virtual address on first access, so translated code reaches them with one load or store at

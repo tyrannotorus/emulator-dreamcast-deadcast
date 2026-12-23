@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2026 tyrannotorus, from Deadcast (built on Flycast): https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+//
 // The emulator's side of the menu (MENU button), styled after NextUI's minarch: Continue, Save, Load, Options,
 // Recomp Store, Quit.
 // Every page of it looks like that first one (its title in a pill, its rows, the buttons at the bottom

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+// Copyright 2026 tyrannotorus, from Deadcast (built on Flycast): https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+//
 // What the emulator says over the game: the frame counter (Show FPS) and its messages, in the menu's font. Each line
 // is a small picture (ui::label, from characters drawn in advance) copied onto every frame just before it is shown
 // (GraphicsContext::setCorners), at the bottom left: the counter, with any message above it. A hosted module's counter
