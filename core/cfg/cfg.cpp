@@ -121,6 +121,11 @@ void deleteEntry(const std::string& section, const std::string& key) {
 	autoSave();
 }
 
+void deleteEntry(const std::string& key) {
+	cfgdb.deleteEntry(key);
+	autoSave();
+}
+
 bool hasEntry(const std::string& section, const std::string& key) {
 	return cfgdb.hasEntry(section, key);
 }

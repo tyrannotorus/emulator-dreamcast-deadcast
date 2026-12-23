@@ -316,6 +316,12 @@ void IniFile::deleteEntry(const std::string& sectionName, const std::string& ent
 	section.entries.erase(entry);
 }
 
+void IniFile::deleteEntry(const std::string& entry)
+{
+	for (auto& [name, section] : sections)
+		section.entries.erase(entry);
+}
+
 std::vector<std::string> IniFile::getEntryNames(const std::string& sectionName) const
 {
 	std::vector<std::string> v;
