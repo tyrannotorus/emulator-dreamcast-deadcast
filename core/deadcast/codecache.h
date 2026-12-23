@@ -10,5 +10,7 @@ namespace deadcast::codecache
 void save();
 // after a save state is loaded: the recorded blocks compiled
 void warm();
+// with the SH4 stopped, its clock changed: every block compiled again, as a block's cycles are set when it is compiled
+void recompile();
 
 }

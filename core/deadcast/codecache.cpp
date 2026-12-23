@@ -1,4 +1,5 @@
 #include "codecache.h"
+#include "emulator.h"
 #include "types.h"
 #include "cfg/option.h"
 #include "hw/sh4/dyna/blockmanager.h"
@@ -189,6 +190,13 @@ void warm()
 	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
 	NOTICE_LOG(DYNAREC, "Deadcast: %u blocks compiled ahead in %lld ms (%u not: changed, compiled already or no room)",
 			compiled, (long long)ms, skipped);
+}
+
+void recompile()
+{
+	save();
+	emu.getSh4Executor()->ResetCache();
+	warm();
 }
 
 }

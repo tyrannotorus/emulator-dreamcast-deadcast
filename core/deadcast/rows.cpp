@@ -84,8 +84,10 @@ const std::vector<Page>& pages()
 			row(config::ShowFPS, "Show FPS", "Frame rate overlay."),
 			row(config::TextureFiltering, "Texture Filter", "Texture smoothing.",
 					{ { "Default", 0 }, { "Nearest", 1 }, { "Linear", 2 } }),
-			row(config::DSPEnabled, "Audio DSP", "Sound effects such as reverb. Slower."),
+			row(config::Sh4Clock, "SH-4 CPU Frequency", "Overclock. Can smooth some games.",
+					{ { "Default", 200 }, { "240 MHz", 240 } }),
 			row(config::ThreadedAudio, "Threaded Audio", "Turning off can fix some games."),
+			row(config::DSPEnabled, "Audio DSP", "Sound effects such as reverb. Slower."),
 		}, {
 			{ "Delete Shader Cache", "This game's. Rebuilt as it plays.", deleteShaderCache, deadcast::shaders::available },
 		} },
