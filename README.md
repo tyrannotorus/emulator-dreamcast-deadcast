@@ -18,7 +18,7 @@ A Sega Dreamcast emulator, originally based on [Flycast](https://github.com/flyi
 # Installation to Anbernic Devices (H700 Chipsets)
 1. Install Deadcast via the [NextUI](https://github.com/LoveRetro/NextUI) [Pak Store](https://github.com/LoveRetro/nextui-pak-store).
 2. Put Dreamcast roms in a `/Roms/Dreamcast (DC-DEADCAST)/` folder on your SD Card.
-3. Put the Dreamcast BIOS (`dc_boot.bin`) in the `/Emus/tg5040/DC-DEADCAST.pak/bios/` folder on your SD Card.
+3. Put the Dreamcast BIOS (`dc_boot.bin`) in the `/Emus/h700/DC-DEADCAST.pak/bios/` folder on your SD Card.
 
 # Credits
 - [Flycast](https://github.com/flyinghead/flycast): the basis for Deadcast.
@@ -48,8 +48,9 @@ If you reference, copy, or adapt code from here into another project, in the sam
 
 Notes for agents working on this repo. Everything above the line is the maintainer's: leave it as written.
 
-Deadcast runs on the TrimUI Brick (NextUI, tg5040) only, as `Emus/tg5040/DC-DEADCAST.pak`. It renders
-with Vulkan on the Brick's PowerVR GE8300 straight to the panel through fb0; SDL2 reads the pad and
+Deadcast runs on NextUI's TrimUI Brick (tg5040) and Anbernic H700 handhelds (h700), as
+`Emus/<platform>/DC-DEADCAST.pak`: the same pak on both. It renders with Vulkan (the Brick's PowerVR GE8300
+through its own driver, the H700's Mali through malisx2) straight to the panel through fb0; SDL2 reads the pad and
 plays the audio; the SH4 runs on the ARM64 dynarec. A recomp module is a separate executable that
 Deadcast hosts: it starts the module as a child process and sleeps until MENU, and the menu, the module's options and the store
 stay Deadcast's.
@@ -104,10 +105,10 @@ from `main`, so the release must exist before the new version reaches `main`. Re
 
 ### Install
 
-Copy `build-brick/DC-DEADCAST.pak` to the SD card's `Emus/tg5040/`.
+Copy `build-brick/DC-DEADCAST.pak` to the SD card's `Emus/tg5040/` (Brick) or `Emus/h700/` (H700).
 
 NextUI picks a game's emulator by the tag in parentheses at the end of its Roms folder's name: a game
-in `Roms/<name> (TAG)/` runs with `Emus/tg5040/TAG.pak`. Deadcast's tag is `DC-DEADCAST`, because `DC`
+in `Roms/<name> (TAG)/` runs with `Emus/<platform>/TAG.pak`. Deadcast's tag is `DC-DEADCAST`, because `DC`
 is taken by the Pak Store's Flycast pak (`DC.pak`); the two can be installed side by side.
 
 Put games in a folder such as `Roms/Dreamcast (DC-DEADCAST)/`: a disc (`.chd`, `.gdi`, `.cdi`), or an
@@ -122,11 +123,11 @@ disc number in its header; Options > Console > Change Disc picks the disc to put
 when the game asks for it. A save state remembers the disc that was in. Images whose header gives no
 disc number (most `.cdi`) are left out.
 
-The BIOS goes in the pak's own `bios/` folder (`Emus/tg5040/DC-DEADCAST.pak/bios/`): `dc_boot.bin` for
+The BIOS goes in the pak's own `bios/` folder (`Emus/<platform>/DC-DEADCAST.pak/bios/`): `dc_boot.bin` for
 Dreamcast discs, `naomi.zip` for NAOMI games. Deadcast looks there first, then in `Bios/DC/`, where
 other Dreamcast paks keep theirs; if neither has it, it shows which file to copy where. A Pak Store
 update keeps the pak's `bios/`; uninstalling the pak removes it. Settings, VMUs and save states are
-kept in `.userdata/tg5040/DC-DEADCAST/`.
+kept in `.userdata/<platform>/DC-DEADCAST/`.
 
 ### Controls
 
