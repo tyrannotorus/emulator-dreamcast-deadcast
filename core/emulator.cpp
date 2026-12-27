@@ -70,9 +70,9 @@ static void loadSpecialSettings()
 
 	if (settings.platform.isConsole())
 	{
-		// Deadcast: the Brick's screen: NTSC (60 Hz), and the VGA cable where the game takes it (below: TV
-		// Composite otherwise); not settings
-		config::Broadcast.override(0);
+		// Deadcast: not settings: the TV standard goes with the region (loadGameSpecificSettings), the cable is VGA where
+		// the game takes it (below: TV Composite otherwise)
+		config::Broadcast.override(4);
 		config::Cable.override(0);
 		// Tony Hawk's Pro Skater 2
 		if (prod_id == "T13008D 05" || prod_id == "T13006N"
@@ -832,9 +832,8 @@ void Emulator::requestReset()
 	getSh4Executor()->Stop();
 }
 
-// Deadcast: the console's region is one the disc runs on: with another, the BIOS opens its own menu and not the game.
-// The one set, else USA, Europe, Japan, in that order. After the game's own settings: a region saved there that the disc
-// does not run on kept the game from starting, whatever was picked since (issue #17)
+// Deadcast: with a region the disc does not run on, the BIOS opens its menu and not the game: the first of USA, Europe,
+// Japan that it does run on instead. After the game's own settings are loaded: they can hold such a region (issue #17)
 static void useDiscRegion()
 {
 	static const char * const names[] { "Japan", "USA", "Europe", "Default" };
@@ -855,13 +854,6 @@ static void useDiscRegion()
 			config::Region.override(region);
 		}
 	}
-	// Broadcast left on Default follows the region, the way Region's own
-	// Default follows IP.BIN above: PAL for Europe, NTSC otherwise.
-	// fixUpDCFlash() skips the out-of-range Default value, which left the
-	// flash byte at the factory setting (NTSC) or at whatever the last
-	// explicit choice wrote.
-	if (config::Broadcast == 4)
-		config::Broadcast.override(config::Region == 2 ? 1 : 0);
 }
 
 void loadGameSpecificSettings()
@@ -879,6 +871,7 @@ void loadGameSpecificSettings()
 
 	// Default per-game settings
 	loadSpecialSettings();
+	const int broadcast = config::Broadcast;
 
 	config::Settings::instance().setGameId(settings.content.gameId);
 	custom_texture.init();
@@ -886,7 +879,12 @@ void loadGameSpecificSettings()
 	// Reload per-game settings
 	config::Settings::instance().load(true);
 	if (settings.platform.isConsole())
+	{
 		useDiscRegion();
+		// Deadcast: PAL (50 Hz without VGA) in Europe, NTSC elsewhere, unless the game needs one (loadSpecialSettings).
+		// Never the one in the game's section: a save state can have left it there
+		config::Broadcast.override(broadcast != 4 ? broadcast : config::Region == 2 ? 1 : 0);
+	}
 	// Deadcast: every change in Options is the game's own (its section of emu.cfg: what was changed for it); Save as
 	// default keeps a page's for the game and puts them in the defaults (deadcast/menu.cpp)
 	if (!settings.content.gameId.empty())

@@ -11,6 +11,7 @@
 #include "vulkan.h"
 #include "wsi/context.h"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -49,7 +50,8 @@ public:
 	// kept pixels go back first)
 	static constexpr int Drawn = -2;
 	static constexpr int Direct = -1;
-	void queue(u32 page, vk::Fence fence, int source = Drawn);
+	// interval: the refreshes the frame before it stays on the screen, at least
+	void queue(u32 page, vk::Fence fence, int source = Drawn, int interval = 1);
 	// until every frame queued is shown
 	void drain();
 	// Deadcast: the frame on the screen as RGB rows, read back from fb0
@@ -80,9 +82,17 @@ private:
 	void restoreMode();
 	// fb0's size differs in NextUI's mode and Deadcast's (the Brick's): pictures need NextUI's
 	bool sizeDiffers() const { return mode.xres != var.xres || mode.yres != var.yres; }
+	void show(const fb_var_screeninfo& in, u32 row);
+	bool waitVblank();
+	// the panel's own refresh, and the two of games
+	enum Rate { Own, Ntsc, Pal };
 	void matchGameRate();
-	void matchBrickRate(volatile u32 *regs);
-	void matchH700Rate(volatile u32 *regs);
+	bool brickTimings();
+	bool h700Timings();
+	void setTiming(Rate rate);
+	void followGameRate();
+	void hold(int interval, bool more);
+	void shownNow();
 	void restoreRate();
 	bool readPage(int page, std::vector<u8>& rgb) const;
 	vk::Rect2D picture() const;
@@ -95,6 +105,7 @@ private:
 	size_t mappedSize = 0;
 	fb_var_screeninfo var{};		// as found: NextUI's mode and page
 	fb_var_screeninfo mode{};		// Deadcast's
+	fb_var_screeninfo onScreen{};	// the one fb0 is in, at the page on the screen
 	u32 firstRow = 0;				// the first page's
 	// from one page's first row to the next's: a page's height, more where a page's bytes are not a multiple of the
 	// alignment the driver binds images at (an RGSP's 720 x 480 lines: 512 rows)
@@ -114,15 +125,18 @@ private:
 	bool pictureMode = false;		// fb0 in NextUI's mode for them
 	std::atomic<bool> modeAtFrame { false };	// back to Deadcast's mode with the next frame shown
 	float refresh = 60.f;
-	// the display controller's timing registers changed (matchGameRate), as found and as set
-	struct RateReg
+	// the display controller's timing registers (null: not reached, or not as expected) and what each rate puts in them
+	struct Timing
 	{
-		u32 offset;
-		u32 found;
-		u32 set;
+		std::array<u32, 2> values;
+		float hz;
+		u32 dots;		// a line and lines a frame, on an H700
+		u32 lines;
 	};
-	uintptr_t rateBase = 0;
-	std::vector<RateReg> rateRegs;
+	volatile u32 *rateRegs = nullptr;
+	std::vector<u32> timingRegs;	// their offsets
+	std::array<Timing, 3> timings{};
+	Rate rateNow = Own;
 	vk::UniqueDeviceMemory memory;
 	std::vector<vk::UniqueImage> images;
 	std::vector<vk::UniqueImageView> views;
@@ -132,7 +146,13 @@ private:
 		u32 page;
 		vk::Fence fence;
 		int source;
+		int interval;
 	};
+	// the show thread's (hold), in microseconds
+	double shownAt = 0.0;			// the vblank the frame on the screen came with
+	double spareLeast = 0.0;		// the least a frame came early by, of the last spareFrames
+	int spareFrames = 0;
+	int spareWindow = 100;			// frames between two looks at it
 	std::thread thread;
 	std::mutex mutex;
 	std::condition_variable changed;

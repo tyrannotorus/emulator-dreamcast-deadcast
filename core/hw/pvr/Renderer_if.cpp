@@ -588,6 +588,10 @@ private:
 };
 static SwapIntervalDetector swapIntervalDetector;
 
+int rend_swapInterval()
+{
+	return swapIntervalDetector.swapInterval();
+}
 
 Renderer* rend_norend();
 Renderer* rend_Vulkan();

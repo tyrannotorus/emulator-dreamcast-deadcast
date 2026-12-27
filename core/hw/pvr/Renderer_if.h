@@ -10,6 +10,8 @@ extern u32 FrameCount;
 bool rend_init_renderer();
 void rend_term_renderer();
 void rend_vblank();
+// Deadcast: 2 while the game draws every other vblank, else 1; on the SH4's thread
+int rend_swapInterval();
 // Deadcast: the polygons of the next frame rendered to the screen, written with that shot (DEADCAST_DUMP_POLYS)
 void rend_dumpPolysAt(int seconds);
 void rend_start_render();

@@ -144,7 +144,7 @@ public:
 		if (overridden) {
 			if (value == overriddenDefault)
 			{
-				// Deadcast: the game's own value dropped: kept, it came back at the next start, whatever was picked since
+				// Deadcast: the game's own entry goes too, or it is back at the next start
 				if (PerGameOption && settings.hasPerGameConfig())
 					deleteEntry(settings.gameId, section + "." + name);
 				return;
@@ -172,8 +172,8 @@ public:
 
 	T& get() { return value; }
 	void set(T v) { value = v; }
-	// Deadcast: the value as the default for every game ([section] in emu.cfg), each game's own dropped; one picked over
-	// the game's override is kept as its own too: the override would hide the default
+	// Deadcast: the value as the default for every game ([section] in emu.cfg), each game's own dropped; kept as this
+	// game's own too where its override would hide the default
 	void saveDefault() const
 	{
 		doSave(section, name);

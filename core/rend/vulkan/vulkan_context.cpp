@@ -475,7 +475,7 @@ void VulkanContext::Present() noexcept
 {
 	if (renderDone)
 	{
-		panel.queue(queuedPage, *drawFences[queuedPage], queuedSource);
+		panel.queue(queuedPage, *drawFences[queuedPage], queuedSource, settings.input.fastForwardMode ? 1 : gameSwapInterval);
 		queuedSource = Panel::Drawn;
 		renderDone = false;
 	}
@@ -761,7 +761,8 @@ bool VulkanContext::GetLastFrame(std::vector<u8>& data, int& width, int& height)
 	return panel.readShown(data, width, height);
 }
 
-// Deadcast: every frame goes to the screen at its vblank (panel.h): no other interval
+// Deadcast: 2 for a game that draws every other vblank (SwapIntervalDetector): Panel::hold
 void VulkanContext::setSwapInterval(int interval)
 {
+	gameSwapInterval = std::clamp(interval, 1, 2);
 }

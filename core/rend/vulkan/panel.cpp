@@ -218,6 +218,9 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 				format(), vk::ComponentMapping(), vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1))));
 	}
 	under.assign(Pages, Under());
+	onScreen = mode;
+	onScreen.xoffset = 0;
+	onScreen.yoffset = var.yoffset;
 	matchGameRate();
 	NOTICE_LOG(RENDERER, "Panel: %d x %d on %d x %d, %.2f Hz, fb0 rows %d to %d, %u pages%s", mode.xres, mode.yres, var.xres, var.yres,
 			refresh, firstRow, rowsUsed - 1, Pages, borrow ? ", the pictures in two of them" : "");
@@ -226,8 +229,7 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 	{
 		fb_var_screeninfo v = var;
 		ioctl(fd, FBIOPUT_VSCREENINFO, &v);
-		v = var;
-		ioctl(fd, FBIOPAN_DISPLAY, &v);
+		show(var, var.yoffset);
 		modeAtFrame = true;
 	}
 
@@ -238,83 +240,77 @@ bool Panel::init(vk::PhysicalDevice physicalDevice, vk::Device device, std::stri
 }
 
 // Deadcast: the panel's refresh as close to the game's as its timing allows, so that no frame is skipped or
-// shown twice for the difference. The game's rate is Deadcast's, 200 MHz / (525 lines x 6355 cycles), 59.945 Hz
-// in VGA and 480i, on the crystal the panel's clock comes from too. Only on a timing as expected; every
-// register restored as found at the end, if it still holds what was written. The display drivers offer no way
-// to it (DISP_LCD_SET_FPS fails on the Brick).
-static constexpr double GameRate = (double)SH4_MAIN_CLOCK / (525.0 * 6355.0);
+// shown twice for the difference: 59.945 Hz (525 lines x 6355 cycles of 200 MHz), or 50 Hz (625 x 6400) on a European
+// console without VGA. Only on a timing as expected; the panel's own is restored at the end, if the registers still
+// hold what was written. The display drivers offer no way to it (DISP_LCD_SET_FPS fails on the Brick).
+static constexpr double NtscRate = (double)SH4_MAIN_CLOCK / (525.0 * 6355.0);
+static constexpr double PalRate = (double)SH4_MAIN_CLOCK / (625.0 * 6400.0);
 
 // The Brick's panel refreshes at about 60.2 Hz: the DSI controller's frame 788 lines instead of 784, about 0.5%
-// slower.
+// slower, or 944 for 50 Hz.
 static constexpr uintptr_t DsiBase = 0x06504000;	// DSI0 (the display node's reg)
 static constexpr u32 DsiFrameReg = 0x1c;			// VT << 16 | lines shown
-static constexpr u32 BrickFrame = (784u << 16) | 768u;
-static constexpr u32 GameFrame = (788u << 16) | 768u;
+static constexpr u32 BrickLines = 784, BrickNtscLines = 788, BrickPalLines = 944;
+static constexpr u32 brickFrame(u32 lines) { return (lines << 16) | 768u; }
 
 // The H700's LCD controller (TCON_LCD0) times the panel in dots of the pixel clock: the RG40XXH's 770 x 522
-// dots at 24 MHz are 59.71 Hz, a frame skipped every 4.5 s. The dots a line and the lines a frame are chosen
-// within a quarter of the panel's front porches of fb0's: on the RG40XXH 767 dots a line, 59.944 Hz, one frame
-// in 12 minutes.
+// dots at 24 MHz are 59.71 Hz, a frame skipped every 4.5 s. The dots a line are chosen within a quarter of the
+// panel's front porch of fb0's: on the RG40XXH 767 dots a line, 59.944 Hz, one frame in 12 minutes. For 50 Hz the
+// lines a frame too, more of them below the picture: 768 x 625 there, 822 x 637 on an RG SP (820 x 536).
 static constexpr uintptr_t TconBase = 0x06511000;
 static constexpr u32 TconLineReg = 0x4c;			// (dots a line - 1) << 16 | back porch and sync - 1
 static constexpr u32 TconFrameReg = 0x50;			// lines a frame x 2 << 16 | back porch and sync - 1
 static constexpr u32 TconTotal = 0x1fffu << 16;
 
-static volatile u32 *mapRegs(uintptr_t base, int& fd, void*& map)
+static volatile u32 *mapRegs(uintptr_t base)
 {
-	fd = open("/dev/mem", O_RDWR | O_SYNC);
+	const int fd = open("/dev/mem", O_RDWR | O_SYNC | O_CLOEXEC);
 	if (fd < 0)
 		return nullptr;
-	map = mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, base);
-	if (map == MAP_FAILED)
-	{
-		::close(fd);
-		return nullptr;
-	}
-	return (volatile u32 *)map;
-}
-
-static void unmapRegs(int fd, void *map)
-{
-	munmap(map, 0x1000);
+	void *map = mmap(nullptr, 0x1000, PROT_READ | PROT_WRITE, MAP_SHARED, fd, base);
 	::close(fd);
+	return map != MAP_FAILED ? (volatile u32 *)map : nullptr;
 }
 
 void Panel::matchGameRate()
 {
-	rateBase = deadcast::device::brick() ? DsiBase : TconBase;
-	int memFd;
-	void *map;
-	volatile u32 *regs = mapRegs(rateBase, memFd, map);
-	if (regs == nullptr)
+	const bool brick = deadcast::device::brick();
+	rateRegs = mapRegs(brick ? DsiBase : TconBase);
+	if (rateRegs == nullptr)
 	{
 		WARN_LOG(RENDERER, "Panel: the display controller's timing cannot be reached: %s", strerror(errno));
 		return;
 	}
-	if (deadcast::device::brick())
-		matchBrickRate(regs);
-	else
-		matchH700Rate(regs);
-	unmapRegs(memFd, map);
-}
-
-void Panel::matchBrickRate(volatile u32 *regs)
-{
-	const u32 found = regs[DsiFrameReg / 4];
-	if (found == BrickFrame)
+	if (brick ? !brickTimings() : !h700Timings())
 	{
-		regs[DsiFrameReg / 4] = GameFrame;
-		rateRegs.push_back({ DsiFrameReg, found, GameFrame });
-		refresh = (float)(refresh * 784.0 / 788.0);
-		NOTICE_LOG(RENDERER, "Panel: 788 lines a frame (was 784): about %.2f Hz", refresh);
+		munmap((void *)rateRegs, 0x1000);
+		rateRegs = nullptr;
+		return;
 	}
-	else if (found == GameFrame)
-		refresh = (float)(refresh * 784.0 / 788.0);	// left so by a run that ended without restoring it
-	else
-		NOTICE_LOG(RENDERER, "Panel: the DSI's frame is %08x, not the Brick's: left as it is", found);
+	setTiming(Ntsc);
 }
 
-void Panel::matchH700Rate(volatile u32 *regs)
+bool Panel::brickTimings()
+{
+	const u32 found = rateRegs[DsiFrameReg / 4];
+	// its own, or one of ours left by a run that ended without restoring it
+	if (found != brickFrame(BrickLines) && found != brickFrame(BrickNtscLines) && found != brickFrame(BrickPalLines))
+	{
+		NOTICE_LOG(RENDERER, "Panel: the DSI's frame is %08x, not the Brick's: left as it is", found);
+		return false;
+	}
+	timingRegs = { DsiFrameReg };
+	const auto timing = [this](u32 lines) { return Timing { { brickFrame(lines) }, refresh * BrickLines / lines }; };
+	const Timing own = timing(BrickLines), ntsc = timing(BrickNtscLines), pal = timing(BrickPalLines);
+	timings[Own] = own;
+	timings[Ntsc] = ntsc;
+	timings[Pal] = pal;
+	NOTICE_LOG(RENDERER, "Panel: %u lines a frame (its own %u): about %.2f Hz, %u for 50 Hz games: about %.2f Hz",
+			BrickNtscLines, BrickLines, ntsc.hz, BrickPalLines, pal.hz);
+	return true;
+}
+
+bool Panel::h700Timings()
 {
 	// fb0's timing is the panel's own, but not always its pixel clock: an RG SP's says 26 MHz (59.156 Hz) and runs at
 	// 59.57 Hz. The clock from the rate measured: pans to the page on the screen, each waiting for a vblank (24 of them,
@@ -323,14 +319,11 @@ void Panel::matchH700Rate(volatile u32 *regs)
 	const u32 lines = var.yres + var.upper_margin + var.lower_margin + var.vsync_len;
 	double measured = 0.0;
 	{
-		fb_var_screeninfo v = mode;
-		v.xoffset = 0;
-		v.yoffset = var.yoffset;
 		constexpr int Frames = 24;
-		bool ok = ioctl(fd, FBIOPAN_DISPLAY, &v) == 0;
+		bool ok = waitVblank();
 		const auto start = std::chrono::steady_clock::now();
 		for (int i = 0; ok && i < Frames; i++)
-			ok = ioctl(fd, FBIOPAN_DISPLAY, &v) == 0;
+			ok = waitVblank();
 		const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 		if (ok && seconds > 0)
 			measured = Frames / seconds;
@@ -338,90 +331,115 @@ void Panel::matchH700Rate(volatile u32 *regs)
 	if (measured < 30.0 || measured > 120.0)
 	{
 		WARN_LOG(RENDERER, "Panel: its rate not measured (%.2f Hz): left as it is", measured);
-		return;
+		return false;
 	}
 	// the rate measured is the panel's at the timing it has now: fb0's, or a run's left unrestored
 	refresh = (float)measured;
-	const u32 nowDots = ((regs[TconLineReg / 4] >> 16) & 0x1fff) + 1, nowLines = ((regs[TconFrameReg / 4] >> 16) & 0x1fff) / 2;
-	const double clock = measured * (nowDots != 0 ? nowDots : dots) * (nowLines != 0 ? nowLines : lines);
-	// the dots a line only, by a quarter of the front porch at most and 1% of the line: an RG SP's panel showed no picture
-	// at 823 x 527 (60.37 Hz, from a clock taken from fb0), and a steady one at 815 x 536 (59.935 Hz, 5 dots fewer a line).
-	// Left as it is unless that comes within 0.05 Hz of the game's rate.
-	const u32 bestLines = lines;
-	u32 bestDots = dots;
-	double bestOff = std::abs(clock / ((double)dots * lines) - GameRate);
+	const u32 lineFound = rateRegs[TconLineReg / 4], frameFound = rateRegs[TconFrameReg / 4];
+	const u32 nowDots = ((lineFound >> 16) & 0x1fff) + 1, nowLines = ((frameFound >> 16) & 0x1fff) / 2;
+	const double clock = measured * nowDots * nowLines;
+	const auto timing = [&](u32 dots, u32 lines) {
+		return Timing { { (lineFound & ~TconTotal) | ((dots - 1) << 16), (frameFound & ~TconTotal) | ((lines * 2) << 16) },
+				(float)(clock / ((double)dots * lines)), dots, lines };
+	};
+	// the dots a line by a quarter of the front porch at most and 1% of the line: an RG SP's panel showed no picture
+	// at 823 x 527 (60.37 Hz, from a clock taken from fb0), and a steady one at 815 x 536 (59.935 Hz, 5 dots fewer a line)
+	// and 822 x 637 (50.002 Hz). Of those as close as the clock's measure can tell (0.01 Hz), the nearest to the panel's.
 	const int dotsRange = std::min((int)var.right_margin / 4, (int)dots / 100);
-	for (int d = -dotsRange; d <= dotsRange; d++)
-	{
-		const double off = std::abs(clock / ((double)(dots + d) * lines) - GameRate);
-		if (off < bestOff - 1e-6 || (off < bestOff + 1e-6 && std::abs(d) < std::abs((int)bestDots - (int)dots)))
+	const auto closest = [&](double rate, bool moreLines) {
+		Timing best = timing(dots, lines);
+		double bestOff = 1000.0;
+		for (int n = 0; n <= 2 * dotsRange; n++)
 		{
-			bestOff = off;
-			bestDots = dots + d;
+			const u32 d = dots + (n % 2 != 0 ? (n + 1) / 2 : -(n / 2));
+			const Timing t = timing(d, moreLines ? (u32)std::lround(clock / (d * rate)) : lines);
+			const double off = std::max(std::abs(t.hz - rate), 0.01);
+			if (off < bestOff - 1e-6)
+			{
+				bestOff = off;
+				best = t;
+			}
 		}
-	}
-	if (bestOff > 0.05)
+		return best;
+	};
+	const Timing own = timing(dots, lines);
+	Timing ntsc = closest(NtscRate, false), pal = closest(PalRate, true);
+	// left as it is unless that comes within 0.05 Hz of the game's rate
+	if (std::abs(ntsc.hz - NtscRate) > 0.05)
 	{
 		NOTICE_LOG(RENDERER, "Panel: %u x %u dots, %.3f Hz measured, left as it is: the game's %.3f Hz is out of reach",
-				dots, lines, measured, GameRate);
-		return;
+				dots, lines, measured, NtscRate);
+		ntsc = own;
 	}
-
-	const u32 lineFound = regs[TconLineReg / 4], frameFound = regs[TconFrameReg / 4];
-	const u32 lineOwn = (lineFound & ~TconTotal) | ((dots - 1) << 16);
-	const u32 frameOwn = (frameFound & ~TconTotal) | ((lines * 2) << 16);
-	const u32 lineSet = (lineFound & ~TconTotal) | ((bestDots - 1) << 16);
-	const u32 frameSet = (frameFound & ~TconTotal) | ((bestLines * 2) << 16);
-	if (lineFound == lineSet && frameFound == frameSet && (lineSet != lineOwn || frameSet != frameOwn))
+	if (std::abs(pal.hz - PalRate) > 0.05 || pal.lines < lines || pal.lines * 2 > (TconTotal >> 16))
 	{
-		// left so by a run that ended without restoring it: fb0's timing back at the end
-		rateRegs.push_back({ TconLineReg, lineOwn, lineSet });
-		rateRegs.push_back({ TconFrameReg, frameOwn, frameSet });
+		WARN_LOG(RENDERER, "Panel: %u x %u dots, %.3f Hz measured: 50 Hz is out of reach", dots, lines, measured);
+		pal = ntsc;
 	}
-	else if (lineFound != lineOwn || frameFound != frameOwn)
+	// its own, or one of ours left by a run that ended without restoring it
+	const auto found = [&](const Timing& t) { return t.values[0] == lineFound && t.values[1] == frameFound; };
+	if (!found(own) && !found(ntsc) && !found(pal))
 	{
 		WARN_LOG(RENDERER, "Panel: the LCD controller's timing (%08x %08x) is not fb0's %u x %u dots: the panel's rate "
 				"left as it is", lineFound, frameFound, dots, lines);
+		return false;
+	}
+	timingRegs = { TconLineReg, TconFrameReg };
+	timings[Own] = own;
+	timings[Ntsc] = ntsc;
+	timings[Pal] = pal;
+	NOTICE_LOG(RENDERER, "Panel: %u x %u dots a frame (fb0's %u x %u, %.3f Hz measured, %.0f kHz): %.4f Hz, the game's %.4f Hz; "
+			"%u x %u for 50 Hz games: %.4f Hz", ntsc.dots, ntsc.lines, dots, lines, measured, clock / 1000.0, ntsc.hz, NtscRate,
+			pal.dots, pal.lines, pal.hz);
+	return true;
+}
+
+void Panel::setTiming(Rate rate)
+{
+	for (size_t i = 0; i < timingRegs.size(); i++)
+		rateRegs[timingRegs[i] / 4] = timings[rate].values[i];
+	rateNow = rate;
+	refresh = timings[rate].hz;
+}
+
+// the page on the screen again: back at the next vblank
+bool Panel::waitVblank()
+{
+	fb_var_screeninfo v = onScreen;
+	return ioctl(fd, FBIOPAN_DISPLAY, &v) == 0;
+}
+
+// Before a frame is shown: the panel at the game's rate. Set at a vblank: in mid-picture it shows as a black bar.
+void Panel::followGameRate()
+{
+	const u32 cycles = spgFrameCycles.load(std::memory_order_relaxed);
+	if (rateRegs == nullptr || cycles == 0)
 		return;
-	}
-	else if (bestDots == dots && bestLines == lines)
-	{
-		NOTICE_LOG(RENDERER, "Panel: %u x %u dots at %.0f kHz, %.3f Hz: as close to the game's %.3f Hz as it gets",
-				dots, lines, clock / 1000.0, clock / ((double)dots * lines), GameRate);
+	// 240p and 288p run a little off these; anything else is a mode half set
+	const double hz = (double)SH4_MAIN_CLOCK / cycles;
+	const Rate wanted = std::abs(hz - PalRate) < 1.0 ? Pal : std::abs(hz - NtscRate) < 1.0 ? Ntsc : rateNow;
+	if (wanted == rateNow)
 		return;
-	}
-	else
-	{
-		if (lineSet != lineFound)
-		{
-			regs[TconLineReg / 4] = lineSet;
-			rateRegs.push_back({ TconLineReg, lineFound, lineSet });
-		}
-		if (frameSet != frameFound)
-		{
-			regs[TconFrameReg / 4] = frameSet;
-			rateRegs.push_back({ TconFrameReg, frameFound, frameSet });
-		}
-	}
-	refresh = (float)(clock / ((double)bestDots * bestLines));
-	NOTICE_LOG(RENDERER, "Panel: %u x %u dots a frame (fb0's %u x %u, %.3f Hz measured, %.0f kHz): %.4f Hz, the game's %.4f Hz",
-			bestDots, bestLines, dots, lines, measured, clock / 1000.0, clock / ((double)bestDots * bestLines), GameRate);
+	waitVblank();
+	setTiming(wanted);
+	shownAt = 0.0;
+	NOTICE_LOG(RENDERER, "Panel: %.4f Hz for the game's %.4f Hz", refresh, hz);
 }
 
 void Panel::restoreRate()
 {
-	if (rateRegs.empty())
+	if (rateRegs == nullptr)
 		return;
-	int memFd;
-	void *map;
-	if (volatile u32 *regs = mapRegs(rateBase, memFd, map))
+	bool ours = true;
+	for (size_t i = 0; i < timingRegs.size(); i++)
+		ours = ours && rateRegs[timingRegs[i] / 4] == timings[rateNow].values[i];
+	if (ours)
 	{
-		for (const RateReg& reg : rateRegs)
-			if (regs[reg.offset / 4] == reg.set)
-				regs[reg.offset / 4] = reg.found;
-		unmapRegs(memFd, map);
+		waitVblank();
+		setTiming(Own);
 	}
-	rateRegs.clear();
+	munmap((void *)rateRegs, 0x1000);
+	rateRegs = nullptr;
 }
 
 void Panel::term()
@@ -458,11 +476,11 @@ void Panel::waitWritable(u32 page)
 	changed.wait(lock, [this, page] { return queuedCount - shownCount < 2 && heldPage != (int)page; });
 }
 
-void Panel::queue(u32 page, vk::Fence fence, int source)
+void Panel::queue(u32 page, vk::Fence fence, int source, int interval)
 {
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		frames.push_back({ page, fence, source });
+		frames.push_back({ page, fence, source, interval });
 		queuedCount++;
 	}
 	changed.notify_all();
@@ -489,9 +507,18 @@ void Panel::showLoop()
 		if (res != vk::Result::eSuccess)
 			WARN_LOG(RENDERER, "Panel: waitForFences failed %d", (int)res);
 		drawCorners(frame.page, frame.source);
+		followGameRate();
+		if (frame.interval > 1)
+		{
+			lock.lock();
+			const bool more = frames.size() > 1;
+			lock.unlock();
+			hold(frame.interval, more);
+		}
 		if (modeAtFrame.exchange(false))
 			frameMode(frame.page);
 		pan(frame.page);
+		shownNow();
 		perfShown();
 		shownPage = (int)frame.page;
 		lock.lock();
@@ -499,6 +526,54 @@ void Panel::showLoop()
 		shownCount++;
 		changed.notify_all();
 	}
+}
+
+static double nowUs()
+{
+	return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Before a frame of a game that draws every other vblank is shown: the one on the screen stays its two refreshes, however
+// unevenly they are finished. more: another frame waits behind this one.
+void Panel::hold(int interval, bool more)
+{
+	const double period = 1e6 / refresh;
+	const double now = nowUs();
+	// the audio about to run out, as for frame skip (ta_ctx.cpp): the game gets to catch up
+	if (shownAt == 0.0 || (more && audioFillPermille.load(std::memory_order_relaxed) < 333))
+	{
+		spareFrames = 0;
+		return;
+	}
+	// A late frame puts all after it a refresh later. Once every one of the last spareWindow could have been shown a
+	// refresh sooner, with a quarter of one to spare, they are again. The window doubles with each late frame (over a
+	// second late is a load, and does not count).
+	const double spare = shownAt + (interval - 1) * period - now;
+	if (spare < -period)
+	{
+		if (spare > -1e6)
+			spareWindow = std::min(spareWindow * 2, 1600);
+		spareFrames = 0;
+		return;
+	}
+	spareLeast = spareFrames == 0 ? spare : std::min(spareLeast, spare);
+	if (++spareFrames >= spareWindow)
+	{
+		spareFrames = 0;
+		if (spareLeast > period / 4)
+			interval--;
+	}
+	for (int i = (int)((now - shownAt) / period); i < interval - 1; i++)
+		waitVblank();
+}
+
+// After a frame's pan: the vblank it came with. The thread can wake late, never early: the earliest time seen counts
+void Panel::shownNow()
+{
+	const double period = 1e6 / refresh;
+	const double now = nowUs();
+	const double refreshes = std::round((now - shownAt) / period);
+	shownAt = shownAt == 0.0 || refreshes > 1000.0 ? now : std::min(now, shownAt + refreshes * period + period * 0.002);
 }
 
 void Panel::setCorners(std::vector<GraphicsContext::Corner> pictures)
@@ -745,10 +820,7 @@ void Panel::showPicture(const u32 *bgra)
 		if (pictureNeedsMode && ioctl(fd, FBIOPUT_VSCREENINFO, &v) != 0)
 			WARN_LOG(RENDERER, "Panel: fb0 not in Deadcast's mode for pictures: %s", strerror(errno));
 		pictureNeedsMode = false;
-		v = in;
-		v.xoffset = 0;
-		v.yoffset = row;
-		ioctl(fd, FBIOPAN_DISPLAY, &v);
+		show(in, row);
 		picturePage ^= 1;
 		return;
 	}
@@ -756,10 +828,7 @@ void Panel::showPicture(const u32 *bgra)
 	if (!pictureMode && sizeDiffers() && ioctl(fd, FBIOPUT_VSCREENINFO, &v) != 0)
 		WARN_LOG(RENDERER, "Panel: fb0 not in its own mode for pictures: %s", strerror(errno));
 	pictureMode = true;
-	v = var;
-	v.xoffset = 0;
-	v.yoffset = row;
-	ioctl(fd, FBIOPAN_DISPLAY, &v);
+	show(var, row);
 	picturePage ^= 1;
 }
 
@@ -851,10 +920,16 @@ void Panel::restoreMode()
 
 void Panel::pan(u32 page)
 {
-	fb_var_screeninfo v = mode;
-	v.xoffset = 0;
-	v.yoffset = rowOf(page);
-	if (ioctl(fd, FBIOPAN_DISPLAY, &v) != 0)
+	show(mode, rowOf(page));
+}
+
+// fb0 at row, in the mode it is in: back at the next vblank
+void Panel::show(const fb_var_screeninfo& in, u32 row)
+{
+	onScreen = in;
+	onScreen.xoffset = 0;
+	onScreen.yoffset = row;
+	if (!waitVblank())
 	{
 		static bool told;
 		if (!told)
