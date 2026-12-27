@@ -256,8 +256,8 @@ static constexpr u32 brickFrame(u32 lines) { return (lines << 16) | 768u; }
 // The H700's LCD controller (TCON_LCD0) times the panel in dots of the pixel clock: the RG40XXH's 770 x 522
 // dots at 24 MHz are 59.71 Hz, a frame skipped every 4.5 s. The dots a line are chosen within a quarter of the
 // panel's front porch of fb0's: on the RG40XXH 767 dots a line, 59.944 Hz, one frame in 12 minutes. For 50 Hz the
-// lines a frame too, more of them below the picture, by the clock measured: 772 x 622 there, 822 x 637 on an RG SP
-// (820 x 536).
+// lines a frame too, more of them below the picture, by the clock measured at each start: 768 x 625 or 772 x 622 there,
+// 822 x 637 on an RG SP (820 x 536).
 static constexpr uintptr_t TconBase = 0x06511000;
 static constexpr u32 TconLineReg = 0x4c;			// (dots a line - 1) << 16 | back porch and sync - 1
 static constexpr u32 TconFrameReg = 0x50;			// lines a frame x 2 << 16 | back porch and sync - 1

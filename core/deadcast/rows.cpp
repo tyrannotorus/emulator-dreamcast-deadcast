@@ -94,6 +94,7 @@ const std::vector<Page>& pages()
 			row(config::Language, "Language", "Applies on restart.",
 					{ { "Japanese", 0 }, { "English", 1 }, { "German", 2 }, { "French", 3 }, { "Spanish", 4 },
 					  { "Italian", 5 }, { "Default", 6 } }),
+			row(config::FastGDRomLoad, "Fast GD-Rom", "Can cause some audio stutter"),
 			row(config::VmuSound, "VMU Sounds", "VMU beeps."),
 		}, {}, {
 			{ "Change Disc", "Changes as the menu closes.", deadcast::discs::names, deadcast::discs::picked,
