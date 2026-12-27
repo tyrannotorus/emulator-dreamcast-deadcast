@@ -143,7 +143,12 @@ public:
 	{
 		if (overridden) {
 			if (value == overriddenDefault)
+			{
+				// Deadcast: the game's own value dropped: kept, it came back at the next start, whatever was picked since
+				if (PerGameOption && settings.hasPerGameConfig())
+					deleteEntry(settings.gameId, section + "." + name);
 				return;
+			}
 			if (!settings.hasPerGameConfig())
 				// overridden options can only be saved in per-game settings
 				return;
@@ -167,15 +172,17 @@ public:
 
 	T& get() { return value; }
 	void set(T v) { value = v; }
-	// Deadcast: the value as the default for every game ([section] in emu.cfg), each game's own dropped; an option the
-	// game overrides keeps the default as it is
+	// Deadcast: the value as the default for every game ([section] in emu.cfg), each game's own dropped; one picked over
+	// the game's override is kept as its own too: the override would hide the default
 	void saveDefault() const
 	{
-		if (overridden)
-			return;
 		doSave(section, name);
 		if (PerGameOption)
+		{
 			deleteEntry(section + "." + name);
+			if (overridden && value != overriddenDefault && settings.hasPerGameConfig())
+				doSave(settings.gameId, section + "." + name);
+		}
 	}
 	// Deadcast: the option's emu.cfg section and key, and its default
 	const std::string& getSection() const { return section; }

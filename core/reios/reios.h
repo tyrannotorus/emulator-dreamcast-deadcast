@@ -1,3 +1,5 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-12-26: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+// Changes: Copyright 2026 tyrannotorus
 #pragma once
 
 #include "types.h"
@@ -38,6 +40,10 @@ struct ip_meta_t
 
 	bool isWindowsCE() { return wince == '1' || memcmp("0WINCEOS.BIN", boot_filename, 12) == 0; }
 	bool supportsVGA() { return vga == '1'; }
+	// Deadcast: the disc runs on a console of this region, as config::Region: 0 Japan, 1 USA, 2 Europe
+	bool supportsRegion(int region) const {
+		return region >= 0 && region <= 2 && memchr(area_symbols, "JUE"[region], sizeof(area_symbols)) != nullptr;
+	}
 	bool isGDROM() const { return memcmp("GD-ROM", disk_type, 6) == 0; }
 	bool isMILCD() const { return memcmp("MIL CD", disk_type, 6) == 0; }
 };
