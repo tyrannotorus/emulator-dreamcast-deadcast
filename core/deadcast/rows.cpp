@@ -4,6 +4,7 @@
 // Deadcast's settings (rows.h). Not listed: the TV standard and the cable, kept NTSC and VGA for the Brick's screen.
 #include "rows.h"
 #include "discs.h"
+#include "reios/reios.h"
 #include "shaders.h"
 #include "types.h"
 #include "ui.h"
@@ -57,6 +58,22 @@ using deadcast::rows::row;
 namespace
 {
 
+// Region: the regions the disc runs on (a disc naming none, or a module's host, which reads no disc: all)
+deadui::options::Setting regionRow()
+{
+	std::vector<std::pair<const char *, int>> all { { "Japan", 0 }, { "USA", 1 }, { "Europe", 2 } };
+	std::vector<std::pair<const char *, int>> disc;
+	for (const auto& region : all)
+		if (ip_meta.supportsRegion(region.second))
+			disc.push_back(region);
+	if (disc.size() == 1)
+		return row(config::Region, "Region", "This disc's only region.", std::move(disc));
+	if (disc.empty())
+		disc = std::move(all);
+	disc.push_back({ "Default", 3 });
+	return row(config::Region, "Region", "Applies on restart.", std::move(disc));
+}
+
 // Emulator's Delete Shader Cache: this game's, compiled again as it is needed
 void deleteShaderCache()
 {
@@ -73,8 +90,7 @@ const std::vector<Page>& pages()
 {
 	static const std::vector<Page> list {
 		{ "Console", "Dreamcast settings.", {
-			row(config::Region, "Region", "Applies on restart.",
-					{ { "Japan", 0 }, { "USA", 1 }, { "Europe", 2 }, { "Default", 3 } }),
+			regionRow(),
 			row(config::Language, "Language", "Applies on restart.",
 					{ { "Japanese", 0 }, { "English", 1 }, { "German", 2 }, { "French", 3 }, { "Spanish", 4 },
 					  { "Italian", 5 }, { "Default", 6 } }),

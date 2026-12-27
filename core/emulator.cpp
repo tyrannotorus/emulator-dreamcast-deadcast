@@ -217,54 +217,6 @@ static void loadSpecialSettings()
 			config::PerStripSorting.override(false);
 		}
 
-		std::string areas(ip_meta.area_symbols, sizeof(ip_meta.area_symbols));
-		bool region_usa = areas.find('U') != std::string::npos;
-		bool region_eu = areas.find('E') != std::string::npos;
-		bool region_japan = areas.find('J') != std::string::npos;
-		if (region_usa || region_eu || region_japan)
-		{
-			switch (config::Region)
-			{
-			case 0: // Japan
-				if (!region_japan)
-				{
-					NOTICE_LOG(BOOT, "Japan region not supported. Using %s instead", region_usa ? "USA" : "Europe");
-					config::Region.override(region_usa ? 1 : 2);
-				}
-				break;
-			case 1: // USA
-				if (!region_usa)
-				{
-					NOTICE_LOG(BOOT, "USA region not supported. Using %s instead", region_eu ? "Europe" : "Japan");
-					config::Region.override(region_eu ? 2 : 0);
-				}
-				break;
-			case 2: // Europe
-				if (!region_eu)
-				{
-					NOTICE_LOG(BOOT, "Europe region not supported. Using %s instead", region_usa ? "USA" : "Japan");
-					config::Region.override(region_usa ? 1 : 0);
-				}
-				break;
-			case 3: // Default
-				if (region_usa)
-					config::Region.override(1);
-				else if (region_eu)
-					config::Region.override(2);
-				else
-					config::Region.override(0);
-				break;
-			}
-		}
-		else
-			WARN_LOG(BOOT, "No region specified in IP.BIN");
-		// Broadcast left on Default follows the region, the way Region's own
-		// Default follows IP.BIN above: PAL for Europe, NTSC otherwise.
-		// fixUpDCFlash() skips the out-of-range Default value, which left the
-		// flash byte at the factory setting (NTSC) or at whatever the last
-		// explicit choice wrote.
-		if (config::Broadcast == 4)
-			config::Broadcast.override(config::Region == 2 ? 1 : 0);
 		if (config::Cable <= 1 && (!ip_meta.supportsVGA()
 				|| prod_id == "T-12504N"	// Caesar's Palace (NTSC)
 				|| prod_id == "12502D-50"))	// Caesar's Palace (PAL)
@@ -880,6 +832,38 @@ void Emulator::requestReset()
 	getSh4Executor()->Stop();
 }
 
+// Deadcast: the console's region is one the disc runs on: with another, the BIOS opens its own menu and not the game.
+// The one set, else USA, Europe, Japan, in that order. After the game's own settings: a region saved there that the disc
+// does not run on kept the game from starting, whatever was picked since (issue #17)
+static void useDiscRegion()
+{
+	static const char * const names[] { "Japan", "USA", "Europe", "Default" };
+	if (!ip_meta.supportsRegion(config::Region))
+	{
+		int region = -1;
+		for (int r : { 1, 2, 0 })
+			if (ip_meta.supportsRegion(r))
+			{
+				region = r;
+				break;
+			}
+		if (region < 0)
+			WARN_LOG(BOOT, "No region specified in IP.BIN");
+		else
+		{
+			NOTICE_LOG(BOOT, "%s region not supported. Using %s instead", names[config::Region & 3], names[region]);
+			config::Region.override(region);
+		}
+	}
+	// Broadcast left on Default follows the region, the way Region's own
+	// Default follows IP.BIN above: PAL for Europe, NTSC otherwise.
+	// fixUpDCFlash() skips the out-of-range Default value, which left the
+	// flash byte at the factory setting (NTSC) or at whatever the last
+	// explicit choice wrote.
+	if (config::Broadcast == 4)
+		config::Broadcast.override(config::Region == 2 ? 1 : 0);
+}
+
 void loadGameSpecificSettings()
 {
 	if (settings.platform.isConsole())
@@ -901,6 +885,8 @@ void loadGameSpecificSettings()
 
 	// Reload per-game settings
 	config::Settings::instance().load(true);
+	if (settings.platform.isConsole())
+		useDiscRegion();
 	// Deadcast: every change in Options is the game's own (its section of emu.cfg: what was changed for it); Save as
 	// default keeps a page's for the game and puts them in the defaults (deadcast/menu.cpp)
 	if (!settings.content.gameId.empty())
