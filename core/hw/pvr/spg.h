@@ -17,6 +17,9 @@ void spg_Reset(bool Manual);
 void spg_Serialize(Serializer& ser);
 void spg_Deserialize(Deserializer& deser);
 
+// Deadcast: SH4 cycles between the game's vblanks: the panel's refresh follows (vulkan/panel.cpp)
+extern std::atomic<u32> spgFrameCycles;
+
 void CalculateSync();
 void read_lightgun_position(int x, int y);
 void scheduleRenderDone(TA_context *cntx);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Copyright 2026 tyrannotorus, from Deadcast (built on Flycast): https://github.com/tyrannotorus/emulator-dreamcast-deadcast
 //
-// Deadcast's settings (rows.h). Not listed: the TV standard and the cable, kept NTSC and VGA for the Brick's screen.
+// Deadcast's settings (rows.h). Not listed: the TV standard, which goes with the region, and the cable, VGA where the game takes it.
 #include "rows.h"
 #include "discs.h"
 #include "reios/reios.h"
@@ -58,7 +58,7 @@ using deadcast::rows::row;
 namespace
 {
 
-// Region: the regions the disc runs on (a disc naming none, or a module's host, which reads no disc: all)
+// Region: those the disc runs on; all if it names none, or for a module (no disc read)
 deadui::options::Setting regionRow()
 {
 	std::vector<std::pair<const char *, int>> all { { "Japan", 0 }, { "USA", 1 }, { "Europe", 2 } };

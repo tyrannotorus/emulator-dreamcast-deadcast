@@ -50,6 +50,7 @@ static u64 last_fps;
 constexpr int PIXEL_CLOCK = 27 * 1000 * 1000;
 static u32 Line_Cycles;
 static u32 Frame_Cycles;
+std::atomic<u32> spgFrameCycles;
 int render_end_schid;
 int vblank_schid;
 
@@ -295,7 +296,7 @@ static void perfVblank()
 {
 	static u64 start, windowStart, emuCpu, renderCpu, aicaCpu;
 	static u32 vblanks, frames, skipped;
-	// the wall time between two emulated vblanks: over 17.5 ms (a frame is 16.68), that frame was late
+	// the wall time between two emulated vblanks: 5% over the game's own, that frame was late
 	static u64 lastVblank, frameMaxUs;
 	static u32 framesOver;
 	u64 now = perfNowUs();
@@ -303,7 +304,7 @@ static void perfVblank()
 	{
 		const u64 frame = now - lastVblank;
 		frameMaxUs = std::max(frameMaxUs, frame);
-		if (frame > 17500)
+		if (frame > Frame_Cycles / (SH4_MAIN_CLOCK / 1000000) * 21 / 20)
 			framesOver++;
 	}
 	lastVblank = now;
@@ -462,6 +463,50 @@ static void fastForwardLimit()
 		due = now - frame;
 }
 
+// Deadcast: evenly spaced vblanks for a game that draws every other one. The screen paces a game that draws them all;
+// this one only the audio output would, a block at a time (43 ms on the Brick), in bursts. The clock follows the audio:
+// up to 0.5% faster or slower to keep its buffer 70% full, and no waiting with less than half in it.
+static void steadyVblank()
+{
+	using Clock = std::chrono::steady_clock;
+	constexpr float FillWanted = 700.f;
+	static bool active;
+	static Clock::time_point due;
+	static u64 lastCycles;
+	static float fill;
+
+	const u64 cycles = sh4_sched_now64();
+	const u64 elapsed = cycles - lastCycles;
+	lastCycles = cycles;
+	const float filled = (float)audioFillPermille.load(std::memory_order_relaxed);
+	const auto now = Clock::now();
+	if (rend_swapInterval() < 2 || settings.input.fastForwardMode || ggpo::active() || filled < 500.f
+			// a state was loaded
+			|| elapsed > SH4_MAIN_CLOCK / 10)
+	{
+		active = false;
+		return;
+	}
+	if (!active)
+	{
+		active = true;
+		due = now;
+		fill = filled;
+		return;
+	}
+	fill += (filled - fill) / 64.f;
+	const double rate = std::clamp((fill - FillWanted) / 1000.f * 0.02f, -0.005f, 0.005f);
+	due += std::chrono::nanoseconds((s64)(elapsed * (1e9 / SH4_MAIN_CLOCK) * (1.0 + rate)));
+	if (due > now)
+	{
+		std::this_thread::sleep_until(due);
+		// not lag (emulationLagMs)
+		sh4HeldBack++;
+	}
+	else if (now - due > std::chrono::milliseconds(50))
+		due = now - std::chrono::milliseconds(50);
+}
+
 static u32 lightgun_line = 0xffff;
 static u32 lightgun_hpos;
 static bool maple_int_pending;
@@ -587,8 +632,11 @@ static int spg_line_sched(int tag, int cycles, int jitter, void *arg)
 			else
 				SPG_STATUS.fieldnum = 0;
 
+			// not in CalculateSync: the game sets a mode in several writes
+			spgFrameCycles.store(Frame_Cycles, std::memory_order_relaxed);
 			rend_vblank();
 			fastForwardLimit();
+			steadyVblank();
 			if (perfEnabled)
 				perfVblank();
 

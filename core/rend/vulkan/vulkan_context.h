@@ -265,6 +265,7 @@ private:
 	int lastDirectPage = -1;		// the last frame's page when drawn straight into it (or a copy of one)
 	u32 queuedPage = 0;				// at Present: the page to show, and how it was drawn (Panel::queue)
 	int queuedSource = Panel::Drawn;
+	int gameSwapInterval = 1;		// setSwapInterval
 	u64 pagesTaken = 0;
 	PFN_vkCmdSetIndexRangeMALISX2 indexRangeHint = nullptr;
 	bool hostImageCopy = false;
