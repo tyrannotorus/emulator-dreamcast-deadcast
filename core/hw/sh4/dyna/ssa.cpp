@@ -817,12 +817,17 @@ void SSAOptimizer::SimplifyExpressionPass()
 void SSAOptimizer::DeadRegisterPass()
 {
 	FlatMap<RegValue, RegValue> aliases;		// (dest reg, version) -> (source reg, version)
+	// Deadcast: div1 sets Q in the status register, which has no new version for it: a copy made of it (stc SR) stays one
+	const auto divides = [this] {
+		return std::any_of(block->oplist.begin(), block->oplist.end(), [](const shil_opcode& op) { return op.op == shop_div1; });
+	};
 
 	// Find aliases
 	for (shil_opcode& op : block->oplist)
 	{
 		// ignore moves from/to int regs to/from fpu regs
-		if (op.op == shop_mov32 && op.rs1.is_reg() && op.rd.is_r32i() == op.rs1.is_r32i())
+		if (op.op == shop_mov32 && op.rs1.is_reg() && op.rd.is_r32i() == op.rs1.is_r32i()
+				&& (op.rs1._reg != reg_sr_status || !divides()))
 		{
 			RegValue dest_reg(op.rd);
 			RegValue src_reg(op.rs1);
@@ -940,7 +945,10 @@ void SSAOptimizer::CombineShiftsPass()
 	{
 		shil_opcode& op = block->oplist[opnum];
 		shil_opcode& next_op = block->oplist[opnum + 1];
-		if (op.op == next_op.op && (op.op == shop_shl || op.op == shop_shr || op.op == shop_sar) && next_op.rs1.is_r32i() && op.rd._reg == next_op.rs1._reg)
+		// Deadcast: only where the second overwrites the first's result: addv's sum goes elsewhere, and its overflow check
+		// needs both
+		if (op.op == next_op.op && (op.op == shop_shl || op.op == shop_shr || op.op == shop_sar) && next_op.rs1.is_r32i() && op.rd._reg == next_op.rs1._reg
+				&& next_op.rd._reg == op.rd._reg)
 		{
 			if (next_op.rs2._imm + op.rs2._imm <= 31)
 			{
