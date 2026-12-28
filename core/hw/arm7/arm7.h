@@ -1,3 +1,4 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-12-27: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
 #pragma once
 #include "types.h"
 
@@ -8,6 +9,8 @@ void init();
 void term();
 void reset();
 void run(u32 samples);
+// Deadcast: translated again, as aramJournal changes
+void flushCode();
 void enable(bool enabled);
 // Called when the arm interrupts the SH4 to make sure it has enough cycles to finish what it's doing.
 void avoidRaceCondition();

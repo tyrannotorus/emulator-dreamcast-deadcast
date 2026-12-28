@@ -736,8 +736,7 @@ void deserialize(Deserializer& deser)
 
 	if (deser.version() <= Deserializer::V31)
 		deser.skip<int>();		// do_sqw index
-	CCN_QACR_write<0>(0, CCN_QACR0.reg_data);
-	CCN_QACR_write<1>(0, CCN_QACR1.reg_data);
+	setSqwHandler();
 
 	deser >> (*p_sh4rcb).cntx;
 	if (deser.version() >= Deserializer::V19 && deser.version() < Deserializer::V21)

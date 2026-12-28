@@ -72,6 +72,14 @@ class CodeBuffer {
     cursor_ = rewound_cursor;
   }
 
+  // Deadcast (tyrannotorus): goes on writing further in the buffer (rec-ARM64/rec_arm64.cpp: a block's code that rarely
+  // runs, away from the rest)
+  void SkipTo(ptrdiff_t offset) {
+    byte* skipped_cursor = buffer_ + offset;
+    VIXL_ASSERT((cursor_ <= skipped_cursor) && (skipped_cursor <= (buffer_ + capacity_)));
+    cursor_ = skipped_cursor;
+  }
+
   template <typename T>
   T GetOffsetAddress(ptrdiff_t offset) const {
     VIXL_STATIC_ASSERT(sizeof(T) >= sizeof(uintptr_t));

@@ -115,29 +115,46 @@ void sqTaRegionsUpdate()
 {
 	Sh4Context& ctx = p_sh4rcb->cntx;
 	u8 *regions = (u8 *)&ctx + SqTaRegionsOffset;
+	static bool ramRegions = true;	// any in sqRamRegions
+	if (ctx.doSqWrite != &sqWriteRemap)
+	{
+		// Deadcast: the same for all, 8 a time: games go from one area to another before each transfer
+		if (ramRegions)
+			memset(sqRamRegions, 0, sizeof(sqRamRegions));
+		ramRegions = false;
+		// TAWriteSQ(dest): dest's bits 23-24 clear
+		const u64 ta = ctx.doSqWrite == &sqWriteTA ? 0x0101010101010101 : 0;
+		const u64 rows[8] = { ta, 0, 0, 0, ta, 0, 0, 0 };
+		memcpy(regions, rows, sizeof(rows));
+		return;
+	}
+	ramRegions = true;
 	for (u32 k = 0; k < 64; k++)
 	{
-		bool ta = false;
-		sqRamRegions[k] = nullptr;
-		if (ctx.doSqWrite == &sqWriteRemap)
-		{
-			// the address: sq_remap[k] | (dest & 0xFFFE0), area 4 and below the YUV converter's
-			const u32 a = sq_remap[k];
-			ta = ((a >> 26) & 7) == 4 && ((a & 0x01FFFFE0) | 0xFFFE0) < 0x800000;
-			// the whole 1 MB in main RAM
-			if (((a >> 29) & 7) != 7 && ((a >> 26) & 7) == 3 && (a & 0xFFFE0) == 0 && (a & RAM_MASK) + 0x100000 <= RAM_SIZE)
-				sqRamRegions[k] = &mem_b[a & RAM_MASK];
-		}
-		else if (ctx.doSqWrite == &sqWriteTA)
-			// TAWriteSQ(dest): dest's bits 23-24 clear
-			ta = (k & 0x18) == 0;
-		regions[k] = ta;
+		// the address: sq_remap[k] | (dest & 0xFFFE0), area 4 and below the YUV converter's
+		const u32 a = sq_remap[k];
+		regions[k] = ((a >> 26) & 7) == 4 && ((a & 0x01FFFFE0) | 0xFFFE0) < 0x800000;
+		// the whole 1 MB in main RAM
+		const bool ram = ((a >> 29) & 7) != 7 && ((a >> 26) & 7) == 3 && (a & 0xFFFE0) == 0 && (a & RAM_MASK) + 0x100000 <= RAM_SIZE;
+		sqRamRegions[k] = ram ? &mem_b[a & RAM_MASK] : nullptr;
 	}
+}
+
+// Deadcast: what setSqwHandler last set, and the area it did for
+static SQWriteFunc *sqwHandler;
+static u32 sqwArea;
+
+// Deadcast: QACR0 written, often with the same area before each transfer: set only for another
+void sqwAreaWritten()
+{
+	if (CCN_QACR0.Area != sqwArea || p_sh4rcb->cntx.doSqWrite != sqwHandler)
+		setSqwHandler();
 }
 
 void setSqwHandler()
 {
 	Sh4Context& ctx = p_sh4rcb->cntx;
+	sqwArea = CCN_QACR0.Area;
 	if (CCN_MMUCR.AT == 1)
 	{
 		ctx.doSqWrite = mmu_enabled() ? &sqWrite<true> : &sqWriteRemap;
@@ -166,5 +183,6 @@ void setSqwHandler()
 			break;
 		}
 	}
+	sqwHandler = ctx.doSqWrite;
 	sqTaRegionsUpdate();
 }

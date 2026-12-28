@@ -28,8 +28,10 @@
 #endif
 #include <list>
 #include <map>
+#include <set>
 #include <unordered_set>
 
+#include "hw/pvr/ta_ctx.h"	// (before vixl's names: s8 and others)
 #include <aarch64/macro-assembler-aarch64.h>
 using namespace vixl::aarch64;
 
@@ -45,6 +47,7 @@ using namespace vixl::aarch64;
 #include "hw/sh4/sh4_mem.h"
 #include "hw/sh4/sh4_rom.h"
 #include "arm64_regalloc.h"
+#include "arm64_sequences.h"
 #include "hw/mem/addrspace.h"
 #include "oslib/virtmem.h"
 #include "emulator.h"
@@ -97,6 +100,10 @@ static DynaCode *sqFlush;
 // (sqPages), to the TA's polygon FIFO right there, anything else through sqWriteMmuTry; returns w0 0, else
 // 1 when translating raises an exception (shop_pref then raises it, the context completed first)
 static DynaCode *sqFlushMmu;
+// Deadcast: while registers are pinned: SR and FPSCR as just written (shop_sync_sr, shop_sync_fpscr), C called only for
+// a change of register bank, or of rounding (GenMainloop)
+static DynaCode *srSync;
+static DynaCode *fpscrSync;
 // Deadcast: the SH4 addresses of stores seen writing to the store queues: compiled inline, straight to sq_buffer
 static std::unordered_set<u32> sqStoreSites;
 // Deadcast: the SH4 addresses of loads seen reading a timer's count, and the address read: compiled inline
@@ -116,14 +123,8 @@ static int tmuChannel(u32 addr)
 	default: return -1;
 	}
 }
-// the TA's, for it (ta.cpp): its state machine (the state at [2048]), the transitions to handle, its
-// data's write pointer and the data's start (that many bytes after it), its context, the data's size
-extern u8 ta_fsm[2049];
+// the TA's, for it (ta.cpp): the transitions to handle
 void DYNACALL ta_vtx_handle(u32 trans);
-extern u8 **const taDataWrite;
-extern const ptrdiff_t taDataRootOffset;
-extern void **const taContext;
-extern const size_t taDataSize;
 static std::vector<std::pair<uintptr_t, DynaCode *>> callThunks;
 
 // Deadcast: MMU accesses the window could not do (the stubs, genMmuAccessStubs): translated, raising
@@ -236,6 +237,140 @@ static void do_sqw_mmu_no_ex(u32 addr, Sh4Context *ctx, u32 pc)
 	}
 }
 
+static void flushCode(void *start, void *end) {
+	virtmem::flush_cache(CC_RW2RX(start), CC_RW2RX(end), start, end);
+}
+
+// Deadcast: a block's exits to known addresses (BranchBlock, NextBlock). In its code a branch each, straight to the block there
+// when linked to it, else to the exit's part out of line (exitAway, exitAwaySize instructions each): the stub that links it
+// on first use (rdv_LinkBlock), or for a link that cannot be, there and on. Written by hand: links come and go all the time.
+constexpr int ExitAwaySize = 3;
+constexpr int DispatchExitSize = 9;		// Deadcast: under the MMU (writeDispatch)
+
+constexpr u32 Nop = 0xD503201F;
+
+static int knownExits(const RuntimeBlockInfo *block)
+{
+	switch (block->BlockType)
+	{
+	case BET_StaticJump:
+	case BET_StaticCall:
+	case BET_StaticIntr:	// with no interrupt pending (genExit)
+		return 1;
+	case BET_Cond_0:
+	case BET_Cond_1:
+		return 2;
+	default:
+		return 0;
+	}
+}
+
+static u32 branchTo(const u32 *from, const void *to)
+{
+	const ptrdiff_t distance = (const u32 *)to - from;
+	verify(distance >= -(1 << 25) && distance < (1 << 25));
+	return 0x14000000 | ((u32)distance & 0x3FFFFFF);
+}
+
+// Deadcast: where an exit to target enters the block it is linked to, else null. Under the MMU, past the pc check, which
+// passes, the pc not stored: nothing reads the context's pc before a block's exit stores it: its interrupt check, its
+// accesses' exceptions and its interpreter fallbacks are given theirs (as without the MMU, whose linked exits store none)
+static const u32 *linkedEntry(const RuntimeBlockInfo *block, u32 target, const RuntimeBlockInfo *linked)
+{
+	if (linked == nullptr || (mmu_enabled() && linked->vaddr != target))
+		return nullptr;
+	const u32 checks = !mmu_enabled() ? 0 : block->keepsFpu ? linked->fpuCheckSize : linked->pcCheckSize;
+	return (const u32 *)((const u8 *)linked->code + checks);
+}
+
+// Deadcast: under the MMU, an exit that cannot be linked (the target's page may be mapped elsewhere): the lookup the
+// main loop makes for a pc (genDispatchLookup), its entry known, and a branch of this exit's own to the code
+static void writeDispatch(u32 *p, u32 target)
+{
+	const u32 offset = (((target ^ (target >> 14)) >> 1) & (MmuDispatchEntries - 1)) * sizeof(MmuDispatchEntry);
+	static_assert(mmuwin::DispatchCacheOffset % 0x1000 == 0 && mmuwin::DispatchCacheOffset >> 12 < 0x1000);
+	p[2] = 0xD1400002 | ((mmuwin::DispatchCacheOffset >> 12) - (offset >> 12)) << 10 | 27 << 5;		// sub x2, x27, #.., lsl 12
+	const u32 inPage = offset & 0xFFF;
+	p[3] = 0xB9400043 | inPage / 4 << 10;			// ldr w3, [x2, vaddr]
+	p[4] = 0xF9400040 | (inPage + 8) / 8 << 10;		// ldr x0, [x2, code]
+	p[5] = 0x6B1D007F;								// cmp w3, w29
+	p[6] = 0x54000041;								// b.ne 2 on
+	p[7] = 0xD61F0000;								// br x0
+	p[8] = branchTo(p + 8, arm64_no_update);
+}
+
+static void writeExitAway(u32 *p, const RuntimeBlockInfo *block, u32 target, const RuntimeBlockInfo *linked, const DynaCode *linkStub, bool cpuRunning)
+{
+	if (const u32 *entry = linkedEntry(block, target, linked))
+	{
+		*p = branchTo(p, entry);
+		return;
+	}
+	// The CpuRunning test is needed when transitioning to disabled mmu
+	if (linked == nullptr && cpuRunning && (!mmu_enabled()
+			|| (!block->mmuNoLink && block->BlockType != BET_StaticIntr && mmu_canLink(block->vaddr, target))))
+	{
+		*p = branchTo(p, linkStub) | 0x80000000;		// bl
+		return;
+	}
+	// the pc in w29 (movz, movk), which the main loop takes and the linked block's pc check
+	p[0] = 0x52800000 | (target & 0xFFFF) << 5 | 29;
+	p[1] = 0x72A00000 | (target >> 16) << 5 | 29;
+	if (linked == nullptr && cpuRunning && block->exitAwaySize == DispatchExitSize)
+		writeDispatch(p, target);
+	else
+		p[2] = branchTo(p + 2, linked != nullptr ? (const void *)linked->code : arm64_no_update);
+}
+
+static void writeExits(const RuntimeBlockInfo *block, const Sh4Context& sh4ctx)
+{
+	const int exits = knownExits(block);
+	if (exits == 0)
+		return;
+	u32 *p = (u32 *)((u8 *)block->code + block->relink_offset);
+	u32 *away = (u32 *)((u8 *)block->code + block->exitAway);
+	if (exits == 1)
+	{
+		const bool toNext = block->BlockType == BET_StaticIntr;
+		const u32 target = toNext ? block->NextBlock : block->BranchBlock;
+		const RuntimeBlockInfo *linked = toNext ? block->pNextBlock : block->pBranchBlock;
+		writeExitAway(away, block, target, linked, linkBlockGenericStub, sh4ctx.CpuRunning);
+		const u32 *entry = linkedEntry(block, target, linked);
+		*p = entry == p + 1 ? Nop : branchTo(p, entry != nullptr ? entry : away);
+		return;
+	}
+	writeExitAway(away, block, block->BranchBlock, block->pBranchBlock, linkBlockBranchStub, sh4ctx.CpuRunning);
+	const u32 *branch = linkedEntry(block, block->BranchBlock, block->pBranchBlock);
+	u32 *awayNext = away + block->exitAwaySize;
+	writeExitAway(awayNext, block, block->NextBlock, block->pNextBlock, linkBlockNextStub, sh4ctx.CpuRunning);
+	const u32 *next = linkedEntry(block, block->NextBlock, block->pNextBlock);
+	if (branch == nullptr)
+		branch = away;
+	if (next == nullptr)
+		next = awayNext;
+	// the one within a conditional branch's reach (1 MB) by it, then the other: nothing when it is the code right behind, as the
+	// block first gone to from here is, compiled next
+	auto inReach = [p](const u32 *to) { return to - p >= -(1 << 18) && to - p < (1 << 18); };
+	bool onSet = block->BlockType & 1;	// taken when the condition is 1
+	if (!inReach(branch) || branch == p + 2)
+	{
+		if (inReach(next))
+		{
+			std::swap(branch, next);
+			onSet = !onSet;
+		}
+		else if (!inReach(branch))
+			branch = away;
+	}
+	const u32 distance = ((u32)(branch - p) & 0x7FFFF) << 5;
+	// the condition: the flags (exitCond), T in w18 (exitTestsT), or w29, from jcond or compileBlock
+	if (block->exitCond != -1)
+		p[0] = 0x54000000 | distance | (u32)(onSet ? block->exitCond : block->exitCond ^ 1);
+	else
+		p[0] = (onSet ? 0x35000000 : 0x34000000) | distance | (block->exitTestsT ? 18 : 29);	// cbnz, cbz
+	p[1] = next == p + 2 ? Nop : branchTo(p + 1, next);
+}
+
 class Arm64Assembler : public MacroAssembler
 {
 	typedef void (MacroAssembler::*Arm64Op_RRO)(const Register&, const Register&, const Operand&);
@@ -247,7 +382,7 @@ public:
 	: Arm64Assembler(sh4ctx, codeBuffer, codeBuffer.get()) { }
 
 	Arm64Assembler(Sh4Context& sh4ctx, Sh4CodeBuffer& codeBuffer, void *buffer)
-	: MacroAssembler((u8 *)buffer, codeBuffer.getFreeSpace()), regalloc(this), sh4ctx(sh4ctx), codeBuffer(codeBuffer)
+	: MacroAssembler((u8 *)buffer, codeBuffer.capacity()), regalloc(this), sh4ctx(sh4ctx), codeBuffer(codeBuffer)
 	{
 		// Deadcast: the macro assembler's FP scratch d15, not d31 (FR15 when pinned)
 		GetScratchVRegisterList()->Remove(d31);
@@ -280,7 +415,7 @@ public:
 		call_fregs.push_back(&s7);
 	}
 
-	void binaryOp_RRO(shil_opcode* op, Arm64Op_RRO arm_op, Arm64Op_RROF arm_op2)
+	void binaryOp_RRO(shil_opcode* op, Arm64Op_RRO arm_op, Arm64Op_RROF arm_op2, FlagsUpdate flags = LeaveFlags)
 	{
 		Operand op3 = Operand(0);
 		if (op->rs2.is_imm())
@@ -299,7 +434,7 @@ public:
 		if (arm_op != NULL)
 			((*this).*arm_op)(regalloc.MapRegister(op->rd), regalloc.MapRegister(op->rs1), op3);
 		else
-			((*this).*arm_op2)(regalloc.MapRegister(op->rd), regalloc.MapRegister(op->rs1), op3, LeaveFlags);
+			((*this).*arm_op2)(regalloc.MapRegister(op->rd), regalloc.MapRegister(op->rs1), op3, flags);
 	}
 
 	void binaryFop(shil_opcode* op, Arm64Fop_RRR arm_op)
@@ -308,7 +443,7 @@ public:
 		VRegister reg2;
 		if (op->rs1.is_imm())
 		{
-			Fmov(s0, reinterpret_cast<f32&>(op->rs1._imm));
+			loadFloat(s0, op->rs1._imm);
 			reg1 = s0;
 		}
 		else
@@ -317,14 +452,23 @@ public:
 		}
 		if (op->rs2.is_imm())
 		{
-			Fmov(s1, reinterpret_cast<f32&>(op->rs2._imm));
-			reg2 = s1;
+			loadFloat(s5, op->rs2._imm);	// (v1-v4: matrixLoaded)
+			reg2 = s5;
 		}
 		else
 		{
 			reg2 = regalloc.MapVRegister(op->rs2);
 		}
 		((*this).*arm_op)(regalloc.MapVRegister(op->rd), reg1, reg2);
+	}
+
+	// Deadcast: an operand's register, or its constant in the one given
+	Register regOrImm(const shil_param& param, const Register& scratch)
+	{
+		if (!param.is_imm())
+			return regalloc.MapRegister(param);
+		Mov(scratch, param.imm_value());
+		return scratch;
 	}
 
 	const Register& GenMemAddr(const shil_opcode& op, const Register* raddr = NULL)
@@ -381,6 +525,1090 @@ public:
 		return *ret_reg;
 	}
 
+	// Deadcast: a constant in an FP register, 0 without a trip from the integer registers
+	void loadFloat(const VRegister& reg, u32 bits)
+	{
+		if (bits == 0)
+			Movi(VRegister(reg.GetCode(), 64), 0);
+		else if ((bits & 0xFFFF) == 0 && !IsImmFP32(reinterpret_cast<const f32&>(bits)))
+		{
+			// Deadcast: 10, 100, 255...: made here, not loaded from a cache line of its own
+			Mov(w16, bits);
+			Fmov(reg, w16);
+		}
+		else
+			Fmov(reg, reinterpret_cast<const f32&>(bits));
+	}
+
+	static bool isReg(const shil_param& param, Sh4RegType first, Sh4RegType last) {
+		return param.is_reg() && param._reg <= last && param._reg + param.count() > first;
+	}
+	static bool writes(const shil_opcode& op, Sh4RegType first, Sh4RegType last) {
+		return isReg(op.rd, first, last) || isReg(op.rd2, first, last);
+	}
+
+	// Deadcast: bt.s and bf.s test T before their delay slot: when that leaves T alone, the exit tests it, as for bt and bf
+	void testTAtExit()
+	{
+		if (!pinnedRegs || !block->has_jcond)
+			return;
+		std::vector<shil_opcode>& ops = block->oplist;
+		const auto jcond = std::find_if(ops.begin(), ops.end(), [](const shil_opcode& op) { return op.op == shop_jcond; });
+		if (jcond == ops.end() || !jcond->rs1.is_reg() || jcond->rs1._reg != reg_sr_T)
+			return;
+		for (auto op = jcond + 1; op != ops.end(); ++op)
+			if (op->op == shop_ifb || op->op == shop_sync_sr || writes(*op, reg_sr_T, reg_sr_T))
+				return;
+		ops.erase(jcond);
+		block->has_jcond = false;
+	}
+
+	// Deadcast: whether op i, an addition or a subtraction, is followed by a comparison of its result with 0 (dt): it then
+	// sets the flags, and there is no compare
+	bool comparedWithZero(size_t i) const
+	{
+		if (i + 1 >= block->oplist.size())
+			return false;
+		const shil_opcode& op = block->oplist[i];
+		const shil_opcode& next = block->oplist[i + 1];
+		return (op.op == shop_sub || op.op == shop_add) && next.op == shop_seteq && op.rd.is_r32i() && next.rs1.is_reg()
+				&& next.rs1._reg == op.rd._reg && next.rs2.is_imm() && next.rs2._imm == 0;
+	}
+
+	// Deadcast: the addresses the block's stores and prefs will have, as far as the registers now (it is compiled as it is
+	// about to run) and its constants tell, else -1. Guesses: they only choose how the code is laid out.
+	void guessAddresses()
+	{
+		guessed.assign(block->oplist.size(), -1);
+		s64 known[16];
+		for (int i = 0; i < 16; i++)
+			known[i] = sh4ctx.r[i];
+		const auto value = [&known](const shil_param& param) -> s64 {
+			if (param.is_null())
+				return 0;
+			if (param.is_imm())
+				return param._imm;
+			return isReg(param, reg_r0, reg_r15) ? known[param._reg - reg_r0] : -1;
+		};
+		for (size_t i = 0; i < block->oplist.size(); i++)
+		{
+			const shil_opcode& op = block->oplist[i];
+			s64 result = -1;
+			if (op.op == shop_ifb || op.op == shop_sync_sr)
+				std::fill(std::begin(known), std::end(known), -1);
+			else if (op.op == shop_mov32)
+				result = value(op.rs1);
+			else if (op.op == shop_add || op.op == shop_sub || op.op == shop_writem || op.op == shop_pref)
+			{
+				const s64 a = value(op.rs1);
+				const s64 b = value(op.op == shop_writem ? op.rs3 : op.rs2);
+				if (a >= 0 && b >= 0)
+					result = (u32)(op.op == shop_sub ? a - b : a + b);
+				if (op.op == shop_writem || op.op == shop_pref)
+					guessed[i] = result;
+			}
+			for (const shil_param *rd : { &op.rd, &op.rd2 })
+				if (isReg(*rd, reg_r0, reg_r15))
+					known[rd->_reg - reg_r0] = rd == &op.rd ? result : -1;
+		}
+	}
+	static bool inStoreQueues(s64 address) {
+		return address >= 0 && (address >> 26) == 0x38;
+	}
+
+	// Deadcast: the stores of a vertex to a store queue, in one block: from one base register, to the same 32 bytes. Their
+	// address is checked once, before the first (arm64seq::queueLine), and x4 then points to the 32 bytes in sq_buffer:
+	// each is one instruction, and the pref that sends them needs no check. Any other address: the same ops as ever, out
+	// of line (genQueueGroupsSlow), and back.
+	struct QueueGroup
+	{
+		size_t first = 0, last = 0;			// ops
+		s32 line = 0;						// the 32 bytes' address, less the base register's value before the first
+		std::map<size_t, u32> stores;		// op, offset in the 32 bytes
+		std::vector<size_t> prefs;
+		Label slow, after;
+		std::unique_ptr<Arm64RegAlloc> before, end;	// the registers before the first op, after the last
+		int matrixBefore = -1, matrixAfter = -1;
+	};
+	std::list<QueueGroup> queueGroups;
+	QueueGroup *queueGroup = nullptr;	// the one being compiled
+	std::vector<s64> guessed;			// guessAddresses
+	int matrixLoaded = -1;				// Deadcast: the matrix (its offset in the context) that v1-v4 hold, else -1 (keepsMatrix)
+
+	bool isQueueStore(const shil_opcode& op) const
+	{
+		return op.op == shop_writem && op.size >= 4 && isReg(op.rs1, reg_r0, reg_r15) && (op.rs3.is_null() || op.rs3.is_imm())
+				&& op.rs2.is_reg() && sqStoreSites.count(block->vaddr + op.guest_offs) != 0;
+	}
+
+	// the group that starts at op first, its 32 bytes at line from the base's value there. With no line: all its stores
+	// to come, wherever they are
+	void scanQueueGroup(QueueGroup& group, size_t first, const s32 *line)
+	{
+		const Sh4RegType base = block->oplist[first].rs1._reg;
+		group.first = first;
+		group.line = line == nullptr ? 0 : *line;
+		s32 moved = 0;	// the base, since the first op
+		for (size_t i = first; i < block->oplist.size(); i++)
+		{
+			const shil_opcode& op = block->oplist[i];
+			if (op.op == shop_ifb || op.op == shop_sync_sr || op.op == shop_sync_fpscr)
+				return;
+			// x4 is one of the three registers blocks allocate
+			std::set<Sh4RegType> allocated;
+			for (const shil_param *param : { &op.rs1, &op.rs2, &op.rs3, &op.rd, &op.rd2 })
+				if (param->is_r32i() && !regalloc.IsPinned(param->_reg))
+					allocated.insert(param->_reg);
+			if (allocated.size() > 2)
+				return;
+			if (isQueueStore(op) && op.rs1._reg == base)
+			{
+				const s32 offset = moved + (op.rs3.is_imm() ? (s32)op.rs3._imm : 0) - group.line;
+				if (line != nullptr && (offset < 0 || offset + op.size > 32 || offset % op.size != 0))
+					return;
+				group.stores[i] = offset;
+				group.last = i;
+			}
+			else if (op.op == shop_pref && op.rs1.is_reg() && op.rs1._reg == base
+					&& (line == nullptr || (moved >= group.line && moved < group.line + 32)))
+			{
+				group.prefs.push_back(i);
+				group.last = i;
+			}
+			if (writes(op, base, base))
+			{
+				if ((op.op != shop_add && op.op != shop_sub) || !op.rs1.is_reg() || op.rs1._reg != base || !op.rs2.is_imm())
+					return;
+				moved += op.op == shop_add ? (s32)op.rs2._imm : -(s32)op.rs2._imm;
+			}
+		}
+	}
+
+	void findQueueGroups(bool optimise)
+	{
+		static_assert(offsetof(Sh4Context, sq_buffer) == 0);
+		queueGroups.clear();
+		if (!pinnedRegs || !windowAccesses() || sqStoreSites.empty())
+			return;
+		for (size_t i = 0; i < block->oplist.size(); i++)
+		{
+			const shil_opcode& op = block->oplist[i];
+			if (!isQueueStore(op) || !compactMemAccess(op, optimise))
+				continue;
+			const s32 offset = op.rs3.is_imm() ? (s32)op.rs3._imm : 0;
+			s32 line;
+			if (inStoreQueues(guessed[i]))
+				line = offset - (s32)(guessed[i] & 31);
+			else
+			{
+				// not known now: all its stores fill 32 bytes
+				QueueGroup all;
+				scanQueueGroup(all, i, nullptr);
+				s32 low = INT32_MAX, high = INT32_MIN;
+				for (const auto& [store, at] : all.stores)
+				{
+					low = std::min(low, (s32)at);
+					high = std::max(high, (s32)at + (s32)block->oplist[store].size);
+				}
+				if (high - low != 32)
+					continue;
+				line = low;
+			}
+			queueGroups.emplace_back();
+			scanQueueGroup(queueGroups.back(), i, &line);
+			if (queueGroups.back().stores.size() < 2)
+				queueGroups.pop_back();
+			else
+				i = queueGroups.back().last;
+		}
+	}
+
+	void beginQueueGroup(size_t i)
+	{
+		const auto group = std::find_if(queueGroups.begin(), queueGroups.end(), [i](const QueueGroup& g) { return g.first == i; });
+		if (group == queueGroups.end())
+			return;
+		if (!regalloc.Reserve(W4))
+		{
+			queueGroups.erase(group);
+			return;
+		}
+		queueGroup = &*group;
+		queueGroup->before = std::make_unique<Arm64RegAlloc>(regalloc);
+		queueGroup->matrixBefore = matrixLoaded;
+		arm64seq::queueLine(*this, regalloc.MapRegister(block->oplist[i].rs1), queueGroup->line, x4, &queueGroup->slow);
+	}
+
+	void endQueueGroup(size_t i)
+	{
+		if (queueGroup == nullptr || queueGroup->last != i)
+			return;
+		Bind(&queueGroup->after);
+		queueGroup->end = std::make_unique<Arm64RegAlloc>(regalloc);
+		queueGroup->matrixAfter = matrixLoaded;
+		queueGroup = nullptr;
+		regalloc.Release(W4);
+	}
+
+	void genQueueGroupsSlow(bool optimise)
+	{
+		if (queueGroups.empty())
+			return;
+		const Arm64RegAlloc done = regalloc;
+		for (QueueGroup& group : queueGroups)
+		{
+			Bind(&group.slow);
+			regalloc = *group.before;
+			matrixLoaded = group.matrixBefore;
+			for (size_t i = group.first; i <= group.last; i++)
+				compileOp(i, optimise);
+			// back to the same registers
+			verify(regalloc.SameAs(*group.end) && matrixLoaded == group.matrixAfter);
+			B(&group.after);
+		}
+		regalloc = done;
+		queueGroups.clear();
+	}
+
+	// a group's store, to x4's 32 bytes
+	bool genQueueGroupStore(const shil_opcode& op, size_t i)
+	{
+		if (queueGroup == nullptr)
+			return false;
+		const auto store = queueGroup->stores.find(i);
+		if (store == queueGroup->stores.end())
+			return false;
+		const MemOperand to(x4, store->second);
+		if (op.size == 8 && regalloc.IsAllocf(op.rs2))
+			Stp(regalloc.MapVRegister(op.rs2, 0), regalloc.MapVRegister(op.rs2, 1), to);
+		else if (op.size == 8)
+		{
+			shil_param_to_host_reg(op.rs2, x1);
+			Str(x1, to);
+		}
+		else if (regalloc.IsAllocg(op.rs2))
+			Str(regalloc.MapRegister(op.rs2), to);
+		else if (regalloc.IsAllocf(op.rs2))
+			Str(regalloc.MapVRegister(op.rs2), to);
+		else
+		{
+			shil_param_to_host_reg(op.rs2, w1);
+			Str(w1, to);
+		}
+		return true;
+	}
+
+	// Deadcast: whether a pref is likely a store queue's flush, else a cache prefetch: compiled in line, or out of line
+	bool likelyFlush(size_t i) const
+	{
+		if (guessed[i] >= 0)
+			return inStoreQueues(guessed[i]);
+		const shil_opcode& op = block->oplist[i];
+		return std::any_of(block->oplist.begin(), block->oplist.end(), [&](const shil_opcode& store) {
+			return isQueueStore(store) && op.rs1.is_reg() && store.rs1._reg == op.rs1._reg;
+		});
+	}
+	bool prefOutOfLine(size_t i)
+	{
+		const shil_opcode& op = block->oplist[i];
+		if (mmu_enabled() || !pinnedRegs || !isReg(op.rs1, reg_r0, reg_r15) || likelyFlush(i))
+			return false;
+		return std::none_of(queueGroups.begin(), queueGroups.end(), [i](const QueueGroup& group) {
+			return std::find(group.prefs.begin(), group.prefs.end(), i) != group.prefs.end();
+		});
+	}
+	struct PrefStub
+	{
+		Label entry, back;
+		Register address;
+		int matrix;
+	};
+	std::list<PrefStub> prefStubs;
+
+	// Deadcast: the cache line at an SH4 address, through the window. A hint: no fault where it maps nothing
+	void genPrefetch(const Register& address)
+	{
+		if (pinnedRegs)
+			Prfm(PLDL1KEEP, MemOperand(x27, address, UXTW));
+	}
+
+	void genPrefStubs()
+	{
+		for (PrefStub& stub : prefStubs)
+		{
+			Bind(&stub.entry);
+			Mov(w0, stub.address);
+			GenCall(sqFlush);
+			genReloadMatrix(stub.matrix);
+			B(&stub.back);
+		}
+		prefStubs.clear();
+	}
+
+	// Deadcast: v1-v4 keep ftrv's matrix for the next one (matrixLoaded) as long as the ops between leave them and XF
+	// alone. A memory access may call C, out of line, where they are then loaded again.
+	void genReloadMatrix(int matrix)
+	{
+		if (matrix != -1)
+			arm64seq::loadMatrix(*this, matrix);
+	}
+	bool keepsMatrix(const shil_opcode& op, size_t i)
+	{
+		if (matrixLoaded == -1 || writes(op, reg_xf_0, reg_xf_15))
+			return false;
+		switch (op.op)
+		{
+		case shop_mov32: case shop_mov64: case shop_jcond: case shop_jdyn: case shop_swaplb: case shop_neg: case shop_not:
+		case shop_and: case shop_or: case shop_xor: case shop_add: case shop_sub: case shop_shl: case shop_shr: case shop_sar:
+		case shop_ror: case shop_adc: case shop_sbc: case shop_negc: case shop_rocr: case shop_rocl: case shop_shld:
+		case shop_shad: case shop_test: case shop_seteq: case shop_setge: case shop_setgt: case shop_setae: case shop_setab:
+		case shop_setpeq: case shop_mul_u16: case shop_mul_s16: case shop_mul_i32: case shop_mul_u64: case shop_mul_s64:
+		case shop_ext_s8: case shop_ext_s16: case shop_xtrct: case shop_fadd: case shop_fsub: case shop_fmul: case shop_fdiv:
+		case shop_fabs: case shop_fneg: case shop_fsqrt: case shop_fmac: case shop_fsrra: case shop_fsetgt: case shop_fseteq:
+		case shop_fsca: case shop_cvt_f2i_t: case shop_cvt_i2f_n: case shop_cvt_i2f_z:
+			return true;
+		case shop_fipr:
+			return pinnedVector(op.rs1) && pinnedVector(op.rs2);
+		case shop_readm:
+		case shop_writem:
+			return op.rs1.is_reg() && pinnedRegs && windowAccesses();
+		case shop_pref:
+			return prefOutOfLine(i);
+		default:
+			return false;
+		}
+	}
+
+	// one op of the block
+	void compileOp(size_t i, bool optimise)
+	{
+		shil_opcode& op  = block->oplist[i];
+		if (op.op != shop_ftrv && !keepsMatrix(op, i))
+			matrixLoaded = -1;
+		regalloc.OpBegin(&op, i);
+
+		switch (op.op)
+		{
+		case shop_ifb:	// Interpreter fallback
+			if (op.rs1._imm)	// if NeedPC()
+			{
+				Mov(w0, op.rs2._imm);
+				Str(w0, sh4_context_mem_operand(&sh4ctx.pc));
+			}
+
+			Mov(x0, x28);
+			Mov(w1, op.rs3._imm);
+			if (!mmu_enabled())
+			{
+				GenCallRuntime(OpDesc[op.rs3._imm]->oph);
+			}
+			else
+			{
+				Mov(x2, reinterpret_cast<uintptr_t>(*OpDesc[op.rs3._imm]->oph));	// op handler
+				Mov(w3, block->vaddr + op.guest_offs - (op.delay_slot ? 1 : 0));	// pc
+
+				GenCallRuntime(interpreter_fallback);
+				// Deadcast: it may have written PTEH, changing the ASID and its window
+				genReloadWindow();
+			}
+
+			break;
+
+		case shop_jcond:
+		case shop_jdyn:
+			{
+				const Register rd = regalloc.MapRegister(op.rd);
+				if (op.rs2.is_imm())
+					Add(rd, regalloc.MapRegister(op.rs1), op.rs2._imm);
+				else
+					Mov(rd, regalloc.MapRegister(op.rs1));
+				// Save it for the branching at the end of the block (pinned, it is there)
+				if (!rd.Is(w29))
+					Mov(w29, rd);
+			}
+			break;
+
+		case shop_mov32:
+			verify(op.rd.is_reg());
+			verify(op.rs1.is_reg() || op.rs1.is_imm());
+
+			if (regalloc.IsAllocf(op.rd))
+			{
+				const VRegister rd = regalloc.MapVRegister(op.rd);
+				if (op.rs1.is_imm())
+					loadFloat(rd, op.rs1._imm);
+				else if (regalloc.IsAllocf(op.rs1))
+					Fmov(rd, regalloc.MapVRegister(op.rs1));
+				else
+					Fmov(rd, regalloc.MapRegister(op.rs1));
+			}
+			else
+			{
+				const Register rd = regalloc.MapRegister(op.rd);
+				if (op.rs1.is_imm())
+					Mov(rd, op.rs1._imm);
+				else if (regalloc.IsAllocg(op.rs1))
+					Mov(rd, regalloc.MapRegister(op.rs1));
+				else
+					Fmov(rd, regalloc.MapVRegister(op.rs1));
+			}
+			break;
+
+		case shop_mov64:
+			{
+				verify(op.rd.is_reg());
+				verify(op.rs1.is_reg() || op.rs1.is_imm());
+
+				if (!regalloc.IsAllocf(op.rd))
+				{
+					verify(!regalloc.IsAllocf(op.rs1));
+					shil_param_to_host_reg(op.rs1, x3);
+					host_reg_to_shil_param(op.rd, x3);
+				}
+				else
+				{
+					const VRegister& rd0 = regalloc.MapVRegister(op.rd, 0);
+					const VRegister& rs0 = regalloc.MapVRegister(op.rs1, 0);
+					const VRegister& rd1 = regalloc.MapVRegister(op.rd, 1);
+					const VRegister& rs1 = regalloc.MapVRegister(op.rs1, 1);
+					if (rd0.Is(rs1))
+					{
+						Fmov(w0, rd0);
+						Fmov(rd0, rs0);
+						Fmov(rd1, w0);
+					}
+					else
+					{
+						if (!rd0.Is(rs0))
+							Fmov(rd0, rs0);
+						if (!rd1.Is(rs1))
+							Fmov(rd1, rs1);
+					}
+				}
+			}
+			break;
+
+		case shop_readm:
+			GenReadMemory(op, i, optimise);
+			break;
+
+		case shop_writem:
+			GenWriteMemory(op, i, optimise);
+			break;
+
+		case shop_sync_sr:
+			if (pinnedRegs)
+				GenCall(srSync);
+			else
+				GenCallRuntime(UpdateSR);
+			break;
+		case shop_sync_fpscr:
+			if (pinnedRegs)
+				GenCall(fpscrSync);
+			else
+			{
+				Mov(x0, x28);
+				GenCallRuntime(Sh4Context::UpdateFPSCR);
+			}
+			break;
+
+		case shop_swaplb:
+			{
+				const Register rs1 = regalloc.MapRegister(op.rs1);
+				const Register rd = regalloc.MapRegister(op.rd);
+				Mov(w0, Operand(rs1, LSR, 16));
+				Rev16(rd, rs1);
+				Bfi(rd, w0, 16, 16);
+			}
+			break;
+
+		case shop_neg:
+			Neg(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1));
+			break;
+		case shop_not:
+			Mvn(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1));
+			break;
+
+		case shop_and:
+			binaryOp_RRO(&op, &MacroAssembler::And, NULL);
+			break;
+		case shop_or:
+			binaryOp_RRO(&op, &MacroAssembler::Orr, NULL);
+			break;
+		case shop_xor:
+			binaryOp_RRO(&op, &MacroAssembler::Eor, NULL);
+			break;
+		case shop_add:
+			binaryOp_RRO(&op, NULL, &MacroAssembler::Add, comparedWithZero(i) ? SetFlags : LeaveFlags);
+			break;
+		case shop_sub:
+			binaryOp_RRO(&op, NULL, &MacroAssembler::Sub, comparedWithZero(i) ? SetFlags : LeaveFlags);
+			break;
+		case shop_shl:
+			if (op.rs2.is_imm())
+				Lsl(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), op.rs2._imm);
+			else if (op.rs2.is_reg())
+				Lsl(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), regalloc.MapRegister(op.rs2));
+			break;
+		case shop_shr:
+			if (op.rs2.is_imm())
+				Lsr(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), op.rs2._imm);
+			else if (op.rs2.is_reg())
+				Lsr(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), regalloc.MapRegister(op.rs2));
+			break;
+		case shop_sar:
+			if (op.rs2.is_imm())
+				Asr(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), op.rs2._imm);
+			else if (op.rs2.is_reg())
+				Asr(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), regalloc.MapRegister(op.rs2));
+			break;
+		case shop_ror:
+			if (op.rs2.is_imm())
+				Ror(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), op.rs2._imm);
+			else if (op.rs2.is_reg())
+				Ror(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), regalloc.MapRegister(op.rs2));
+			break;
+
+		case shop_adc:
+			{
+				Register reg1;
+				Operand op2 = Operand(0);
+				Register reg3;
+				if (op.rs1.is_imm())
+				{
+					Mov(w0, op.rs1.imm_value());
+					reg1 = w0;
+				}
+				else
+				{
+					reg1 = regalloc.MapRegister(op.rs1);
+				}
+				if (op.rs2.is_imm())
+					op2 = Operand(op.rs2.imm_value());
+				else
+					op2 = regalloc.MapRegister(op.rs2);
+				if (op.rs3.is_imm())
+				{
+					Mov(w1, op.rs3.imm_value());
+					reg3 = w1;
+				}
+				else
+				{
+					reg3 = regalloc.MapRegister(op.rs3);
+				}
+				Cmp(reg3, 1);	// C = rs3
+				Adcs(regalloc.MapRegister(op.rd), reg1, op2); // (C,rd)=rs1+rs2+rs3(C)
+				if (!deadCarry(op, i))
+					Cset(regalloc.MapRegister(op.rd2), cs);	// rd2 = C
+			}
+			break;
+		case shop_sbc:
+			{
+				Register reg1;
+				Operand op2 = Operand(0);
+				Operand op3 = Operand(0);
+				if (op.rs1.is_imm())
+				{
+					Mov(w0, op.rs1.imm_value());
+					reg1 = w0;
+				}
+				else
+				{
+					reg1 = regalloc.MapRegister(op.rs1);
+				}
+				if (op.rs2.is_imm())
+					op2 = Operand(op.rs2.imm_value());
+				else
+					op2 = regalloc.MapRegister(op.rs2);
+				if (op.rs3.is_imm())
+					op3 = Operand(op.rs3.imm_value());
+				else
+					op3 = regalloc.MapRegister(op.rs3);
+				Cmp(wzr, op3);	// C = ~rs3
+				Sbcs(regalloc.MapRegister(op.rd), reg1, op2); // (C,rd) = rs1 - rs2 - ~rs3(C)
+				if (!deadCarry(op, i))
+					Cset(regalloc.MapRegister(op.rd2), cc);	// rd2 = ~C
+			}
+			break;
+		case shop_negc:
+			{
+				Operand op1 = Operand(0);
+				Operand op2 = Operand(0);
+				if (op.rs1.is_imm())
+					op1 = Operand(op.rs1.imm_value());
+				else
+					op1 = regalloc.MapRegister(op.rs1);
+				if (op.rs2.is_imm())
+					op2 = Operand(op.rs2.imm_value());
+				else
+					op2 = regalloc.MapRegister(op.rs2);
+				Cmp(wzr, op2);	// C = ~rs2
+				Sbcs(regalloc.MapRegister(op.rd), wzr, op1);	// (C,rd) = 0 - rs1 - ~rs2(C)
+				if (!deadCarry(op, i))
+					Cset(regalloc.MapRegister(op.rd2), cc);			// rd2 = ~C
+			}
+			break;
+
+		case shop_rocr:
+			{
+				Register reg1;
+				Register reg2;
+				if (op.rs1.is_imm())
+				{
+					Mov(w1, op.rs1.imm_value());
+					reg1 = w1;
+				}
+				else
+				{
+					reg1 = regalloc.MapRegister(op.rs1);
+				}
+				if (op.rs2.is_imm())
+				{
+					Mov(w2, op.rs2.imm_value());
+					reg2 = w2;
+				}
+				else
+				{
+					reg2 = regalloc.MapRegister(op.rs2);
+				}
+				const bool carry = !deadCarry(op, i);
+				if (carry)
+					Ubfx(w0, reg1, 0, 1);										// w0 = rs1[0] (new C)
+				const Register rd = regalloc.MapRegister(op.rd);
+				Mov(rd, Operand(reg1, LSR, 1));	// rd = rs1 >> 1
+				Bfi(rd, reg2, 31, 1);				// rd |= C << 31
+				if (carry)
+					Mov(regalloc.MapRegister(op.rd2), w0);						// rd2 = w0 (new C)
+			}
+			break;
+		case shop_rocl:
+			{
+				Register reg1;
+				Register reg2;
+				if (op.rs1.is_imm())
+				{
+					Mov(w0, op.rs1.imm_value());
+					reg1 = w0;
+				}
+				else
+				{
+					reg1 = regalloc.MapRegister(op.rs1);
+				}
+				if (op.rs2.is_imm())
+				{
+					Mov(w1, op.rs2.imm_value());
+					reg2 = w1;
+				}
+				else
+				{
+					reg2 = regalloc.MapRegister(op.rs2);
+				}
+				const bool carry = !deadCarry(op, i);
+				if (carry)
+					Tst(reg1, 0x80000000);						// Z = ~rs1[31]
+				Orr(regalloc.MapRegister(op.rd), reg2, Operand(reg1, LSL, 1)); // rd = rs1 << 1 | rs2(C)
+				if (carry)
+					Cset(regalloc.MapRegister(op.rd2), ne);		// rd2 = ~Z(C)
+			}
+			break;
+
+		case shop_shld:
+		case shop_shad:
+			{
+				Register reg1;
+				if (op.rs1.is_imm())
+				{
+					Mov(w0, op.rs1.imm_value());
+					reg1 = w0;
+				}
+				else
+				{
+					reg1 = regalloc.MapRegister(op.rs1);
+				}
+				arm64seq::shiftVar(*this, regalloc.MapRegister(op.rd), reg1, regalloc.MapRegister(op.rs2), op.op == shop_shad);
+			}
+			break;
+
+		case shop_test:
+		case shop_seteq:
+		case shop_setge:
+		case shop_setgt:
+		case shop_setae:
+		case shop_setab:
+			{
+				const Register rs1 = regalloc.MapRegister(op.rs1);
+				if (op.op == shop_test)
+				{
+					if (op.rs2.is_imm())
+						Tst(rs1, op.rs2._imm);
+					else
+						Tst(rs1, regalloc.MapRegister(op.rs2));
+				}
+				else if (i == 0 || !comparedWithZero(i - 1))
+				{
+					// Deadcast: signed, cmp/eq #-1 a cmn
+					if (op.rs2.is_imm())
+						Cmp(rs1, (int64_t)(s32)op.rs2._imm);
+					else
+						Cmp(rs1, regalloc.MapRegister(op.rs2));
+				}
+
+				static const Condition shop_conditions[] = { eq, eq, ge, gt, hs, hi };
+
+				Cset(regalloc.MapRegister(op.rd), shop_conditions[op.op - shop_test]);
+			}
+			break;
+		case shop_setpeq:
+			{
+				Register reg1;
+				Register reg2;
+				if (op.rs1.is_imm())
+				{
+					Mov(w0, op.rs1.imm_value());
+					reg1 = w0;
+				}
+				else
+				{
+					reg1 = regalloc.MapRegister(op.rs1);
+				}
+				if (op.rs2.is_imm())
+				{
+					Mov(w1, op.rs2.imm_value());
+					reg2 = w1;
+				}
+				else
+				{
+					reg2 = regalloc.MapRegister(op.rs2);
+				}
+				arm64seq::anyByteEqual(*this, regalloc.MapRegister(op.rd), reg1, reg2);
+			}
+			break;
+
+		case shop_mul_u16:
+			{
+				Register reg2;
+				if (op.rs2.is_imm())
+				{
+					Mov(w0, op.rs2.imm_value());
+					reg2 = w0;
+				}
+				else
+				{
+					reg2 = regalloc.MapRegister(op.rs2);
+				}
+				Uxth(w1, regalloc.MapRegister(op.rs1));
+				Uxth(w2, reg2);
+				Mul(regalloc.MapRegister(op.rd), w1, w2);
+			}
+			break;
+		case shop_mul_s16:
+			{
+				Register reg2;
+				if (op.rs2.is_imm())
+				{
+					Mov(w0, op.rs2.imm_value());
+					reg2 = w0;
+				}
+				else
+				{
+					reg2 = regalloc.MapRegister(op.rs2);
+				}
+				Sxth(w1, regalloc.MapRegister(op.rs1));
+				Sxth(w2, reg2);
+				Mul(regalloc.MapRegister(op.rd), w1, w2);
+			}
+			break;
+		case shop_mul_i32:
+			{
+				Register reg2;
+				if (op.rs2.is_imm())
+				{
+					Mov(w0, op.rs2.imm_value());
+					reg2 = w0;
+				}
+				else
+				{
+					reg2 = regalloc.MapRegister(op.rs2);
+				}
+				Mul(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), reg2);
+			}
+			break;
+		case shop_mul_u64:
+		case shop_mul_s64:
+			{
+				Register reg2;
+				if (op.rs2.is_imm())
+				{
+					Mov(w0, op.rs2.imm_value());
+					reg2 = w0;
+				}
+				else
+				{
+					reg2 = regalloc.MapRegister(op.rs2);
+				}
+				const Register& rd_xreg = regalloc.MapRegister(op.rd).X();
+				if (op.op == shop_mul_u64)
+					Umull(rd_xreg, regalloc.MapRegister(op.rs1), reg2);
+				else
+					Smull(rd_xreg, regalloc.MapRegister(op.rs1), reg2);
+				const Register& rd2_xreg = regalloc.MapRegister(op.rd2).X();
+				Lsr(rd2_xreg, rd_xreg, 32);
+			}
+			break;
+
+		case shop_pref:
+			{
+				if (prefOutOfLine(i))
+				{
+					// Deadcast: a cache prefetch, most likely: nothing to do, and the flush out of line
+					prefStubs.emplace_back();
+					PrefStub& stub = prefStubs.back();
+					stub.address = regalloc.MapRegister(op.rs1);
+					stub.matrix = matrixLoaded;
+					Lsr(w1, stub.address, 26);
+					Cmp(w1, 0x38);
+					B(&stub.entry, eq);
+					// Deadcast: the cache line, asked for as the SH4 would
+					genPrefetch(stub.address);
+					Bind(&stub.back);
+					break;
+				}
+				Label not_sqw;
+				if (op.rs1.is_imm())
+					Mov(w0, op.rs1._imm);
+				else if (queueGroup != nullptr
+						&& std::find(queueGroup->prefs.begin(), queueGroup->prefs.end(), i) != queueGroup->prefs.end())
+					// Deadcast: checked with the stores before it (QueueGroup)
+					Mov(w0, regalloc.MapRegister(op.rs1));
+				else
+				{
+					if (regalloc.IsAllocg(op.rs1))
+						Lsr(w1, regalloc.MapRegister(op.rs1), 26);
+					else
+					{
+						Ldr(w0, sh4_context_mem_operand(op.rs1._reg));
+						Lsr(w1, w0, 26);
+					}
+					Cmp(w1, 0x38);
+					B(&not_sqw, ne);
+					if (regalloc.IsAllocg(op.rs1))
+						Mov(w0, regalloc.MapRegister(op.rs1));
+				}
+
+				// Deadcast: (the stubs take the context from x28)
+				if (sqFlushMmu == nullptr && (mmu_enabled() || !pinnedRegs))
+					Mov(x1, x28);
+				if (mmu_enabled())
+				{
+					// Deadcast: pinned, the flush's fast path first (sqFlushMmu), without a call out
+					// Deadcast: written unless translating the address raises an exception, which is
+					// then raised out of line, the context completed first (genPrefSlowPaths)
+					prefSlowPaths.emplace_back();
+					PrefSlowPath& slow = prefSlowPaths.back();
+					slow.addr = op.rs1;
+					if (op.rs1.is_reg() && regalloc.IsAllocg(op.rs1))
+						slow.addrHost = regalloc.MapRegister(op.rs1).GetCode();
+					slow.pc = block->vaddr + op.guest_offs - (op.delay_slot ? 1 : 0);
+					slow.dirty = regalloc.mmuDirty;
+					if (sqFlushMmu != nullptr)
+						GenCall(sqFlushMmu);
+					else
+						GenCallRuntime(sqWriteMmuTry);
+					Cbnz(w0, &slow.entry);
+					Bind(&slow.back);
+				}
+				else if (pinnedRegs)
+					GenCall(sqFlush);
+				else
+				{
+					Ldr(x3, sh4_context_mem_operand(&sh4ctx.doSqWrite));
+					Blr(x3);
+				}
+				Bind(&not_sqw);
+				if (op.rs1.is_reg() && regalloc.IsAllocg(op.rs1) && !likelyFlush(i))
+					genPrefetch(regalloc.MapRegister(op.rs1));
+			}
+			break;
+
+		case shop_ext_s8:
+			Sxtb(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1));
+			break;
+		case shop_ext_s16:
+			Sxth(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1));
+			break;
+
+		case shop_xtrct:
+			{
+				const Register rd = regalloc.MapRegister(op.rd);
+				Register rs1;
+				if (op.rs1.is_imm()) {
+					rs1 = w1;
+					Mov(rs1, op.rs1._imm);
+				}
+				else
+				{
+					rs1 = regalloc.MapRegister(op.rs1);
+				}
+				Register rs2;
+				if (op.rs2.is_imm()) {
+					rs2 = w2;
+					Mov(rs2, op.rs2._imm);
+				}
+				else
+				{
+					rs2 = regalloc.MapRegister(op.rs2);
+				}
+				// Deadcast: the middle of rs2:rs1, whichever registers are the same
+				Extr(rd, rs2, rs1, 16);
+			}
+			break;
+
+		//
+		// FPU
+		//
+
+		case shop_fadd:
+			binaryFop(&op, &MacroAssembler::Fadd);
+			break;
+		case shop_fsub:
+			binaryFop(&op, &MacroAssembler::Fsub);
+			break;
+		case shop_fmul:
+			binaryFop(&op, &MacroAssembler::Fmul);
+			break;
+		case shop_fdiv:
+			binaryFop(&op, &MacroAssembler::Fdiv);
+			break;
+
+		case shop_fabs:
+			Fabs(regalloc.MapVRegister(op.rd), regalloc.MapVRegister(op.rs1));
+			break;
+		case shop_fneg:
+			Fneg(regalloc.MapVRegister(op.rd), regalloc.MapVRegister(op.rs1));
+			break;
+		case shop_fsqrt:
+			Fsqrt(regalloc.MapVRegister(op.rd), regalloc.MapVRegister(op.rs1));
+			break;
+
+		case shop_fmac:
+			Fmadd(regalloc.MapVRegister(op.rd), regalloc.MapVRegister(op.rs3), regalloc.MapVRegister(op.rs2), regalloc.MapVRegister(op.rs1));
+			break;
+
+		case shop_fsrra:
+			Fsqrt(s0, regalloc.MapVRegister(op.rs1));
+			Fmov(s5, 1.f);	// (v1-v4: matrixLoaded)
+			Fdiv(regalloc.MapVRegister(op.rd), s5, s0);
+			break;
+
+		case shop_fsetgt:
+		case shop_fseteq:
+			Fcmp(regalloc.MapVRegister(op.rs1), regalloc.MapVRegister(op.rs2));
+			Cset(regalloc.MapRegister(op.rd), op.op == shop_fsetgt ? gt : eq);
+			break;
+
+		case shop_fsca:
+			genAddress(x1, &sin_table);
+			if (op.rs1.is_reg())
+				Add(x1, x1, Operand(regalloc.MapRegister(op.rs1), UXTH, 3));
+			else
+				Add(x1, x1, Operand(op.rs1.imm_value() << 3));
+			if (regalloc.IsAllocf(op.rd))
+			{
+				Ldp(regalloc.MapVRegister(op.rd, 0), regalloc.MapVRegister(op.rd, 1), MemOperand(x1));
+			}
+			else
+			{
+				Ldr(x2, MemOperand(x1));
+				Str(x2, sh4_context_mem_operand(op.rd._reg));
+			}
+			break;
+
+		// Deadcast: fipr and ftrv in single precision, fused multiply-adds: the SH4 computes them with
+		// errors of its own, not exactly either (the interpreter's, in double, is exact)
+		case shop_fipr:
+			if (pinnedVector(op.rs1) && pinnedVector(op.rs2) && regalloc.IsAllocf(op.rd))
+			{
+				arm64seq::innerProduct(*this, regalloc.MapVRegister(op.rd), 16 + (op.rs1._reg - reg_fr_0), 16 + (op.rs2._reg - reg_fr_0));
+				break;
+			}
+			genLoadVector(v0, op.rs1);
+			genLoadVector(v1, op.rs2);
+			Fmul(v5.V4S(), v0.V4S(), v1.V4S());
+			Faddp(v6.V4S(), v5.V4S(), v5.V4S());
+			Faddp(s7, v6.V2S());
+			host_reg_to_shil_param(op.rd, s7);
+			break;
+
+		case shop_ftrv:
+			// fd[i] = sum over j of fn[j] * fm[j * 4 + i]: the lanes are the four results
+			if (pinnedVector(op.rs1) && op.rd._reg == op.rs1._reg)
+			{
+				const int matrix = op.rs2.reg_offset();
+				if (matrixLoaded != matrix)
+					arm64seq::loadMatrix(*this, matrix);
+				matrixLoaded = matrix;
+				arm64seq::transformVector(*this, 16 + (op.rs1._reg - reg_fr_0));
+				break;
+			}
+			matrixLoaded = -1;
+			genLoadVector(v0, op.rs1);
+			Add(x2, x28, op.rs2.reg_offset());
+			Ld1(v1.V4S(), v2.V4S(), v3.V4S(), v4.V4S(), MemOperand(x2));
+			Fmul(v5.V4S(), v1.V4S(), v0.S(), 0);
+			Fmla(v5.V4S(), v2.V4S(), v0.S(), 1);
+			Fmla(v5.V4S(), v3.V4S(), v0.S(), 2);
+			Fmla(v5.V4S(), v4.V4S(), v0.S(), 3);
+			genStoreVector(op.rd, v5);
+			break;
+
+		case shop_frswap:
+			// Deadcast: pinned FR0-FR15 with the other bank, in the context
+			if (pinnedRegs)
+			{
+				arm64seq::swapBank(*this, 16, op.rd.reg_offset());
+				break;
+			}
+			Add(x2, x28, op.rs1.reg_offset());
+			Add(x3, x28, op.rd.reg_offset());
+			Ld4(v0.V2D(), v1.V2D(), v2.V2D(), v3.V2D(), MemOperand(x2));
+			Ld4(v4.V2D(), v5.V2D(), v6.V2D(), v7.V2D(), MemOperand(x3));
+			St4(v4.V2D(), v5.V2D(), v6.V2D(), v7.V2D(), MemOperand(x2));
+			St4(v0.V2D(), v1.V2D(), v2.V2D(), v3.V2D(), MemOperand(x3));
+			break;
+
+		case shop_cvt_f2i_t:
+			arm64seq::floatToInt(*this, regalloc.MapRegister(op.rd), regalloc.MapVRegister(op.rs1));
+			break;
+
+		// Deadcast: divisions here, no call to C
+		case shop_div32u:
+			arm64seq::divide32u(*this, regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rd2), regOrImm(op.rs1, w0),
+					regOrImm(op.rs2, w1), regOrImm(op.rs3, w17));
+			break;
+		case shop_div32s:
+			arm64seq::divide32s(*this, regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rd2), regOrImm(op.rs1, w0),
+					regOrImm(op.rs2, w1), regOrImm(op.rs3, w17));
+			break;
+		case shop_div32p2:
+			arm64seq::divideFixup(*this, regalloc.MapRegister(op.rd), regOrImm(op.rs1, w2), regOrImm(op.rs2, w3), regOrImm(op.rs3, w17));
+			break;
+		case shop_div1:
+			arm64seq::divideStep(*this, regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rd2), regOrImm(op.rs1, w2),
+					regOrImm(op.rs2, w17), regOrImm(op.rs3, w3), sh4_context_mem_operand(&sh4ctx.sr.status));
+			break;
+
+		case shop_cvt_i2f_n:
+		case shop_cvt_i2f_z:
+			Scvtf(regalloc.MapVRegister(op.rd), regalloc.MapRegister(op.rs1));
+			break;
+
+		default:
+			shil_chf[op.op](&op);
+			break;
+		}
+		regalloc.OpEnd(&op);
+	}
+
 	void compileBlock(RuntimeBlockInfo* block, bool force_checks, bool optimise)
 	{
 		//printf("REC-ARM64 compiling %08x\n", block->addr);
@@ -389,6 +1617,7 @@ public:
 		block->mmuStubs.clear();
 		block->mmuSites.clear();
 		block->exitTestsT = false;
+		block->exitCond = -1;
 		// Deadcast: whether its exits keep SR.FD as its FPU check found it (no SR written, no fallback that may)
 		block->keepsFpu = mmu_enabled() && block->has_fpu_op;
 		for (const shil_opcode& op : block->oplist)
@@ -398,21 +1627,25 @@ public:
 		CheckBlock(force_checks, block);
 		
 		// run register allocator
+		testTAtExit();
 		regalloc.DoAlloc(block, pinnedRegs);
+		matrixLoaded = -1;
+		guessAddresses();
+		findQueueGroups(optimise);
 
 		// scheduler
 		// Deadcast: the timeslice run out (the counter negative): out of line, at the block's end. With the
 		// registers pinned, the counter is in w7: no load nor store
 		if (pinnedRegs)
 		{
-			Tbnz(w7, 31, &timesliceOver);
+			genRareBranch(w7, 31, timesliceNear, timesliceIsland);
 			Bind(&cyclesRemaining);
 			Sub(w7, w7, block->guest_cycles);
 		}
 		else
 		{
 			Ldr(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
-			Tbnz(w1, 31, &timesliceOver);
+			genRareBranch(w1, 31, timesliceNear, timesliceIsland);
 			Bind(&cyclesRemaining);
 			Sub(w1, w1, block->guest_cycles);
 			Str(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
@@ -436,730 +1669,13 @@ public:
 
 		for (size_t i = 0; i < block->oplist.size(); i++)
 		{
-			shil_opcode& op  = block->oplist[i];
-			regalloc.OpBegin(&op, i);
-
-			switch (op.op)
-			{
-			case shop_ifb:	// Interpreter fallback
-				if (op.rs1._imm)	// if NeedPC()
-				{
-					Mov(w0, op.rs2._imm);
-					Str(w0, sh4_context_mem_operand(&sh4ctx.pc));
-				}
-
-				Mov(x0, x28);
-				Mov(w1, op.rs3._imm);
-				if (!mmu_enabled())
-				{
-					GenCallRuntime(OpDesc[op.rs3._imm]->oph);
-				}
-				else
-				{
-					Mov(x2, reinterpret_cast<uintptr_t>(*OpDesc[op.rs3._imm]->oph));	// op handler
-					Mov(w3, block->vaddr + op.guest_offs - (op.delay_slot ? 1 : 0));	// pc
-
-					GenCallRuntime(interpreter_fallback);
-					// Deadcast: it may have written PTEH, changing the ASID and its window
-					genReloadWindow();
-				}
-
-				break;
-
-			case shop_jcond:
-			case shop_jdyn:
-				{
-					const Register rd = regalloc.MapRegister(op.rd);
-					if (op.rs2.is_imm())
-						Add(rd, regalloc.MapRegister(op.rs1), op.rs2._imm);
-					else
-						Mov(rd, regalloc.MapRegister(op.rs1));
-					// Save it for the branching at the end of the block
-					Mov(w29, rd);
-				}
-				break;
-
-			case shop_mov32:
-				verify(op.rd.is_reg());
-				verify(op.rs1.is_reg() || op.rs1.is_imm());
-
-				if (regalloc.IsAllocf(op.rd))
-				{
-					const VRegister rd = regalloc.MapVRegister(op.rd);
-					if (op.rs1.is_imm())
-						Fmov(rd, reinterpret_cast<f32&>(op.rs1._imm));
-					else if (regalloc.IsAllocf(op.rs1))
-						Fmov(rd, regalloc.MapVRegister(op.rs1));
-					else
-						Fmov(rd, regalloc.MapRegister(op.rs1));
-				}
-				else
-				{
-					const Register rd = regalloc.MapRegister(op.rd);
-					if (op.rs1.is_imm())
-						Mov(rd, op.rs1._imm);
-					else if (regalloc.IsAllocg(op.rs1))
-						Mov(rd, regalloc.MapRegister(op.rs1));
-					else
-						Fmov(rd, regalloc.MapVRegister(op.rs1));
-				}
-				break;
-
-			case shop_mov64:
-				{
-					verify(op.rd.is_reg());
-					verify(op.rs1.is_reg() || op.rs1.is_imm());
-
-					if (!regalloc.IsAllocf(op.rd))
-					{
-						verify(!regalloc.IsAllocf(op.rs1));
-						shil_param_to_host_reg(op.rs1, x3);
-						host_reg_to_shil_param(op.rd, x3);
-					}
-					else
-					{
-						const VRegister& rd0 = regalloc.MapVRegister(op.rd, 0);
-						const VRegister& rs0 = regalloc.MapVRegister(op.rs1, 0);
-						const VRegister& rd1 = regalloc.MapVRegister(op.rd, 1);
-						const VRegister& rs1 = regalloc.MapVRegister(op.rs1, 1);
-						if (rd0.Is(rs1))
-						{
-							Fmov(w0, rd0);
-							Fmov(rd0, rs0);
-							Fmov(rd1, w0);
-						}
-						else
-						{
-							if (!rd0.Is(rs0))
-								Fmov(rd0, rs0);
-							if (!rd1.Is(rs1))
-								Fmov(rd1, rs1);
-						}
-					}
-				}
-				break;
-
-			case shop_readm:
-				GenReadMemory(op, i, optimise);
-				break;
-
-			case shop_writem:
-				GenWriteMemory(op, i, optimise);
-				break;
-
-			case shop_sync_sr:
-				GenCallRuntime(UpdateSR);
-				break;
-			case shop_sync_fpscr:
-				Mov(x0, x28);
-				GenCallRuntime(Sh4Context::UpdateFPSCR);
-				break;
-
-			case shop_swaplb:
-				{
-					const Register rs1 = regalloc.MapRegister(op.rs1);
-					const Register rd = regalloc.MapRegister(op.rd);
-					Mov(w0, Operand(rs1, LSR, 16));
-					Rev16(rd, rs1);
-					Bfi(rd, w0, 16, 16);
-				}
-				break;
-
-			case shop_neg:
-				Neg(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1));
-				break;
-			case shop_not:
-				Mvn(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1));
-				break;
-
-			case shop_and:
-				binaryOp_RRO(&op, &MacroAssembler::And, NULL);
-				break;
-			case shop_or:
-				binaryOp_RRO(&op, &MacroAssembler::Orr, NULL);
-				break;
-			case shop_xor:
-				binaryOp_RRO(&op, &MacroAssembler::Eor, NULL);
-				break;
-			case shop_add:
-				binaryOp_RRO(&op, NULL, &MacroAssembler::Add);
-				break;
-			case shop_sub:
-				binaryOp_RRO(&op, NULL, &MacroAssembler::Sub);
-				break;
-			case shop_shl:
-				if (op.rs2.is_imm())
-					Lsl(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), op.rs2._imm);
-				else if (op.rs2.is_reg())
-					Lsl(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), regalloc.MapRegister(op.rs2));
-				break;
-			case shop_shr:
-				if (op.rs2.is_imm())
-					Lsr(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), op.rs2._imm);
-				else if (op.rs2.is_reg())
-					Lsr(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), regalloc.MapRegister(op.rs2));
-				break;
-			case shop_sar:
-				if (op.rs2.is_imm())
-					Asr(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), op.rs2._imm);
-				else if (op.rs2.is_reg())
-					Asr(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), regalloc.MapRegister(op.rs2));
-				break;
-			case shop_ror:
-				if (op.rs2.is_imm())
-					Ror(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), op.rs2._imm);
-				else if (op.rs2.is_reg())
-					Ror(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), regalloc.MapRegister(op.rs2));
-				break;
-
-			case shop_adc:
-				{
-					Register reg1;
-					Operand op2 = Operand(0);
-					Register reg3;
-					if (op.rs1.is_imm())
-					{
-						Mov(w0, op.rs1.imm_value());
-						reg1 = w0;
-					}
-					else
-					{
-						reg1 = regalloc.MapRegister(op.rs1);
-					}
-					if (op.rs2.is_imm())
-						op2 = Operand(op.rs2.imm_value());
-					else
-						op2 = regalloc.MapRegister(op.rs2);
-					if (op.rs3.is_imm())
-					{
-						Mov(w1, op.rs3.imm_value());
-						reg3 = w1;
-					}
-					else
-					{
-						reg3 = regalloc.MapRegister(op.rs3);
-					}
-					Cmp(reg3, 1);	// C = rs3
-					Adcs(regalloc.MapRegister(op.rd), reg1, op2); // (C,rd)=rs1+rs2+rs3(C)
-					if (!deadCarry(op, i))
-						Cset(regalloc.MapRegister(op.rd2), cs);	// rd2 = C
-				}
-				break;
-			case shop_sbc:
-				{
-					Register reg1;
-					Operand op2 = Operand(0);
-					Operand op3 = Operand(0);
-					if (op.rs1.is_imm())
-					{
-						Mov(w0, op.rs1.imm_value());
-						reg1 = w0;
-					}
-					else
-					{
-						reg1 = regalloc.MapRegister(op.rs1);
-					}
-					if (op.rs2.is_imm())
-						op2 = Operand(op.rs2.imm_value());
-					else
-						op2 = regalloc.MapRegister(op.rs2);
-					if (op.rs3.is_imm())
-						op3 = Operand(op.rs3.imm_value());
-					else
-						op3 = regalloc.MapRegister(op.rs3);
-					Cmp(wzr, op3);	// C = ~rs3
-					Sbcs(regalloc.MapRegister(op.rd), reg1, op2); // (C,rd) = rs1 - rs2 - ~rs3(C)
-					if (!deadCarry(op, i))
-						Cset(regalloc.MapRegister(op.rd2), cc);	// rd2 = ~C
-				}
-				break;
-			case shop_negc:
-				{
-					Operand op1 = Operand(0);
-					Operand op2 = Operand(0);
-					if (op.rs1.is_imm())
-						op1 = Operand(op.rs1.imm_value());
-					else
-						op1 = regalloc.MapRegister(op.rs1);
-					if (op.rs2.is_imm())
-						op2 = Operand(op.rs2.imm_value());
-					else
-						op2 = regalloc.MapRegister(op.rs2);
-					Cmp(wzr, op2);	// C = ~rs2
-					Sbcs(regalloc.MapRegister(op.rd), wzr, op1);	// (C,rd) = 0 - rs1 - ~rs2(C)
-					if (!deadCarry(op, i))
-						Cset(regalloc.MapRegister(op.rd2), cc);			// rd2 = ~C
-				}
-				break;
-
-			case shop_rocr:
-				{
-					Register reg1;
-					Register reg2;
-					if (op.rs1.is_imm())
-					{
-						Mov(w1, op.rs1.imm_value());
-						reg1 = w1;
-					}
-					else
-					{
-						reg1 = regalloc.MapRegister(op.rs1);
-					}
-					if (op.rs2.is_imm())
-					{
-						Mov(w2, op.rs2.imm_value());
-						reg2 = w2;
-					}
-					else
-					{
-						reg2 = regalloc.MapRegister(op.rs2);
-					}
-					const bool carry = !deadCarry(op, i);
-					if (carry)
-						Ubfx(w0, reg1, 0, 1);										// w0 = rs1[0] (new C)
-					const Register rd = regalloc.MapRegister(op.rd);
-					Mov(rd, Operand(reg1, LSR, 1));	// rd = rs1 >> 1
-					Bfi(rd, reg2, 31, 1);				// rd |= C << 31
-					if (carry)
-						Mov(regalloc.MapRegister(op.rd2), w0);						// rd2 = w0 (new C)
-				}
-				break;
-			case shop_rocl:
-				{
-					Register reg1;
-					Register reg2;
-					if (op.rs1.is_imm())
-					{
-						Mov(w0, op.rs1.imm_value());
-						reg1 = w0;
-					}
-					else
-					{
-						reg1 = regalloc.MapRegister(op.rs1);
-					}
-					if (op.rs2.is_imm())
-					{
-						Mov(w1, op.rs2.imm_value());
-						reg2 = w1;
-					}
-					else
-					{
-						reg2 = regalloc.MapRegister(op.rs2);
-					}
-					const bool carry = !deadCarry(op, i);
-					if (carry)
-						Tst(reg1, 0x80000000);						// Z = ~rs1[31]
-					Orr(regalloc.MapRegister(op.rd), reg2, Operand(reg1, LSL, 1)); // rd = rs1 << 1 | rs2(C)
-					if (carry)
-						Cset(regalloc.MapRegister(op.rd2), ne);		// rd2 = ~Z(C)
-				}
-				break;
-
-			case shop_shld:
-			case shop_shad:
-				{
-					Register reg1;
-					if (op.rs1.is_imm())
-					{
-						Mov(w0, op.rs1.imm_value());
-						reg1 = w0;
-					}
-					else
-					{
-						reg1 = regalloc.MapRegister(op.rs1);
-					}
-					Label positive_shift, negative_shift, end;
-					const Register rs2 = regalloc.MapRegister(op.rs2);
-					Tbz(rs2, 31, &positive_shift);
-					Cmn(rs2, 32);
-					B(&negative_shift, ne);
-					const Register rd = regalloc.MapRegister(op.rd);
-					// rs2 == -32 => rd = 0 (logical) or 0/-1 (arith)
-					if (op.op == shop_shld)
-						// Logical shift
-						//Lsr(rd, reg1, 31);
-						Mov(rd, wzr);
-					else
-						// Arithmetic shift
-						Asr(rd, reg1, 31);
-					B(&end);
-
-					Bind(&positive_shift);
-					// rs2 >= 0 => left shift
-					Lsl(rd, reg1, rs2);
-					B(&end);
-
-					Bind(&negative_shift);
-					// rs2 < 0 => right shift
-					Neg(w1, rs2);
-					if (op.op == shop_shld)
-						// Logical shift
-						Lsr(rd, reg1, w1);
-					else
-						// Arithmetic shift
-						Asr(rd, reg1, w1);
-					Bind(&end);
-				}
-				break;
-
-			case shop_test:
-			case shop_seteq:
-			case shop_setge:
-			case shop_setgt:
-			case shop_setae:
-			case shop_setab:
-				{
-					const Register rs1 = regalloc.MapRegister(op.rs1);
-					if (op.op == shop_test)
-					{
-						if (op.rs2.is_imm())
-							Tst(rs1, op.rs2._imm);
-						else
-							Tst(rs1, regalloc.MapRegister(op.rs2));
-					}
-					else
-					{
-						// Deadcast: signed, cmp/eq #-1 a cmn
-						if (op.rs2.is_imm())
-							Cmp(rs1, (int64_t)(s32)op.rs2._imm);
-						else
-							Cmp(rs1, regalloc.MapRegister(op.rs2));
-					}
-
-					static const Condition shop_conditions[] = { eq, eq, ge, gt, hs, hi };
-
-					Cset(regalloc.MapRegister(op.rd), shop_conditions[op.op - shop_test]);
-				}
-				break;
-			case shop_setpeq:
-				{
-					Register reg1;
-					Register reg2;
-					if (op.rs1.is_imm())
-					{
-						Mov(w0, op.rs1.imm_value());
-						reg1 = w0;
-					}
-					else
-					{
-						reg1 = regalloc.MapRegister(op.rs1);
-					}
-					if (op.rs2.is_imm())
-					{
-						Mov(w1, op.rs2.imm_value());
-						reg2 = w1;
-					}
-					else
-					{
-						reg2 = regalloc.MapRegister(op.rs2);
-					}
-					Eor(w1, reg1, reg2);
-					const Register rd = regalloc.MapRegister(op.rd);
-					Mov(rd, wzr);
-					Mov(w2, wzr);	// wzr not supported by csinc (?!)
-					Tst(w1, 0xFF000000);
-					Csinc(rd, rd, w2, ne);
-					Tst(w1, 0x00FF0000);
-					Csinc(rd, rd, w2, ne);
-					Tst(w1, 0x0000FF00);
-					Csinc(rd, rd, w2, ne);
-					Tst(w1, 0x000000FF);
-					Csinc(rd, rd, w2, ne);
-				}
-				break;
-
-			case shop_mul_u16:
-				{
-					Register reg2;
-					if (op.rs2.is_imm())
-					{
-						Mov(w0, op.rs2.imm_value());
-						reg2 = w0;
-					}
-					else
-					{
-						reg2 = regalloc.MapRegister(op.rs2);
-					}
-					Uxth(w1, regalloc.MapRegister(op.rs1));
-					Uxth(w2, reg2);
-					Mul(regalloc.MapRegister(op.rd), w1, w2);
-				}
-				break;
-			case shop_mul_s16:
-				{
-					Register reg2;
-					if (op.rs2.is_imm())
-					{
-						Mov(w0, op.rs2.imm_value());
-						reg2 = w0;
-					}
-					else
-					{
-						reg2 = regalloc.MapRegister(op.rs2);
-					}
-					Sxth(w1, regalloc.MapRegister(op.rs1));
-					Sxth(w2, reg2);
-					Mul(regalloc.MapRegister(op.rd), w1, w2);
-				}
-				break;
-			case shop_mul_i32:
-				{
-					Register reg2;
-					if (op.rs2.is_imm())
-					{
-						Mov(w0, op.rs2.imm_value());
-						reg2 = w0;
-					}
-					else
-					{
-						reg2 = regalloc.MapRegister(op.rs2);
-					}
-					Mul(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1), reg2);
-				}
-				break;
-			case shop_mul_u64:
-			case shop_mul_s64:
-				{
-					Register reg2;
-					if (op.rs2.is_imm())
-					{
-						Mov(w0, op.rs2.imm_value());
-						reg2 = w0;
-					}
-					else
-					{
-						reg2 = regalloc.MapRegister(op.rs2);
-					}
-					const Register& rd_xreg = regalloc.MapRegister(op.rd).X();
-					if (op.op == shop_mul_u64)
-						Umull(rd_xreg, regalloc.MapRegister(op.rs1), reg2);
-					else
-						Smull(rd_xreg, regalloc.MapRegister(op.rs1), reg2);
-					const Register& rd2_xreg = regalloc.MapRegister(op.rd2).X();
-					Lsr(rd2_xreg, rd_xreg, 32);
-				}
-				break;
-
-			case shop_pref:
-				{
-					Label not_sqw;
-					if (op.rs1.is_imm())
-						Mov(w0, op.rs1._imm);
-					else
-					{
-						if (regalloc.IsAllocg(op.rs1))
-							Lsr(w1, regalloc.MapRegister(op.rs1), 26);
-						else
-						{
-							Ldr(w0, sh4_context_mem_operand(op.rs1._reg));
-							Lsr(w1, w0, 26);
-						}
-						Cmp(w1, 0x38);
-						B(&not_sqw, ne);
-						if (regalloc.IsAllocg(op.rs1))
-							Mov(w0, regalloc.MapRegister(op.rs1));
-					}
-
-					Mov(x1, x28);
-					if (mmu_enabled())
-					{
-						// Deadcast: pinned, the flush's fast path first (sqFlushMmu), without a call out
-						// Deadcast: written unless translating the address raises an exception, which is
-						// then raised out of line, the context completed first (genPrefSlowPaths)
-						prefSlowPaths.emplace_back();
-						PrefSlowPath& slow = prefSlowPaths.back();
-						slow.addr = op.rs1;
-						if (op.rs1.is_reg() && regalloc.IsAllocg(op.rs1))
-							slow.addrHost = regalloc.MapRegister(op.rs1).GetCode();
-						slow.pc = block->vaddr + op.guest_offs - (op.delay_slot ? 1 : 0);
-						slow.dirty = regalloc.mmuDirty;
-						if (sqFlushMmu != nullptr)
-							GenCall(sqFlushMmu);
-						else
-							GenCallRuntime(sqWriteMmuTry);
-						Cbnz(w0, &slow.entry);
-						Bind(&slow.back);
-					}
-					else if (pinnedRegs)
-						GenCall(sqFlush);
-					else
-					{
-						Ldr(x3, sh4_context_mem_operand(&sh4ctx.doSqWrite));
-						Blr(x3);
-					}
-					Bind(&not_sqw);
-				}
-				break;
-
-			case shop_ext_s8:
-				Sxtb(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1));
-				break;
-			case shop_ext_s16:
-				Sxth(regalloc.MapRegister(op.rd), regalloc.MapRegister(op.rs1));
-				break;
-
-			case shop_xtrct:
-				{
-					const Register rd = regalloc.MapRegister(op.rd);
-					Register rs1;
-					if (op.rs1.is_imm()) {
-						rs1 = w1;
-						Mov(rs1, op.rs1._imm);
-					}
-					else
-					{
-						rs1 = regalloc.MapRegister(op.rs1);
-					}
-					Register rs2;
-					if (op.rs2.is_imm()) {
-						rs2 = w2;
-						Mov(rs2, op.rs2._imm);
-					}
-					else
-					{
-						rs2 = regalloc.MapRegister(op.rs2);
-					}
-					if (rd.Is(rs1))
-					{
-						verify(!rd.Is(rs2));
-						Lsr(rd, rs1, 16);
-						Lsl(w0, rs2, 16);
-					}
-					else
-					{
-						Lsl(rd, rs2, 16);
-						Lsr(w0, rs1, 16);
-					}
-					Orr(rd, rd, w0);
-				}
-				break;
-
-			//
-			// FPU
-			//
-
-			case shop_fadd:
-				binaryFop(&op, &MacroAssembler::Fadd);
-				break;
-			case shop_fsub:
-				binaryFop(&op, &MacroAssembler::Fsub);
-				break;
-			case shop_fmul:
-				binaryFop(&op, &MacroAssembler::Fmul);
-				break;
-			case shop_fdiv:
-				binaryFop(&op, &MacroAssembler::Fdiv);
-				break;
-
-			case shop_fabs:
-				Fabs(regalloc.MapVRegister(op.rd), regalloc.MapVRegister(op.rs1));
-				break;
-			case shop_fneg:
-				Fneg(regalloc.MapVRegister(op.rd), regalloc.MapVRegister(op.rs1));
-				break;
-			case shop_fsqrt:
-				Fsqrt(regalloc.MapVRegister(op.rd), regalloc.MapVRegister(op.rs1));
-				break;
-
-			case shop_fmac:
-				Fmadd(regalloc.MapVRegister(op.rd), regalloc.MapVRegister(op.rs3), regalloc.MapVRegister(op.rs2), regalloc.MapVRegister(op.rs1));
-				break;
-
-			case shop_fsrra:
-				Fsqrt(s0, regalloc.MapVRegister(op.rs1));
-				Fmov(s1, 1.f);
-				Fdiv(regalloc.MapVRegister(op.rd), s1, s0);
-				break;
-
-			case shop_fsetgt:
-			case shop_fseteq:
-				Fcmp(regalloc.MapVRegister(op.rs1), regalloc.MapVRegister(op.rs2));
-				Cset(regalloc.MapRegister(op.rd), op.op == shop_fsetgt ? gt : eq);
-				break;
-
-			case shop_fsca:
-				Mov(x1, reinterpret_cast<uintptr_t>(&sin_table));
-				if (op.rs1.is_reg())
-					Add(x1, x1, Operand(regalloc.MapRegister(op.rs1), UXTH, 3));
-				else
-					Add(x1, x1, Operand(op.rs1.imm_value() << 3));
-				if (regalloc.IsAllocf(op.rd))
-				{
-					Ldp(regalloc.MapVRegister(op.rd, 0), regalloc.MapVRegister(op.rd, 1), MemOperand(x1));
-				}
-				else
-				{
-					Ldr(x2, MemOperand(x1));
-					Str(x2, sh4_context_mem_operand(op.rd._reg));
-				}
-				break;
-
-			// Deadcast: fipr and ftrv in single precision, fused multiply-adds: the SH4 computes them with
-			// errors of its own, not exactly either (the interpreter's, in double, is exact)
-			case shop_fipr:
-				genLoadVector(v0, op.rs1);
-				genLoadVector(v1, op.rs2);
-				Fmul(v5.V4S(), v0.V4S(), v1.V4S());
-				Faddp(v6.V4S(), v5.V4S(), v5.V4S());
-				Faddp(s7, v6.V2S());
-				host_reg_to_shil_param(op.rd, s7);
-				break;
-
-			case shop_ftrv:
-				// fd[i] = sum over j of fn[j] * fm[j * 4 + i]: the lanes are the four results
-				genLoadVector(v0, op.rs1);
-				Add(x2, x28, op.rs2.reg_offset());
-				Ld1(v1.V4S(), v2.V4S(), v3.V4S(), v4.V4S(), MemOperand(x2));
-				Fmul(v5.V4S(), v1.V4S(), v0.S(), 0);
-				Fmla(v5.V4S(), v2.V4S(), v0.S(), 1);
-				Fmla(v5.V4S(), v3.V4S(), v0.S(), 2);
-				Fmla(v5.V4S(), v4.V4S(), v0.S(), 3);
-				genStoreVector(op.rd, v5);
-				break;
-
-			case shop_frswap:
-				// Deadcast: swapped in the context, pinned FR0-FR15 stored first and loaded after
-				if (pinnedRegs)
-					genPinnedFrStore();
-				Add(x2, x28, op.rs1.reg_offset());
-				Add(x3, x28, op.rd.reg_offset());
-				Ld4(v0.V2D(), v1.V2D(), v2.V2D(), v3.V2D(), MemOperand(x2));
-				Ld4(v4.V2D(), v5.V2D(), v6.V2D(), v7.V2D(), MemOperand(x3));
-				St4(v4.V2D(), v5.V2D(), v6.V2D(), v7.V2D(), MemOperand(x2));
-				St4(v0.V2D(), v1.V2D(), v2.V2D(), v3.V2D(), MemOperand(x3));
-				if (pinnedRegs)
-					genPinnedFrLoad();
-				break;
-
-			case shop_cvt_f2i_t:
-				{
-					const VRegister& from = regalloc.MapVRegister(op.rs1);
-					const Register& to = regalloc.MapRegister(op.rd);
-					Fcvtzs(to, from);
-					Mov(w0, 0x7FFFFF80);
-					Cmp(to, w0);
-					Mov(w0, 0x7FFFFFFF);
-					Csel(to, w0, to, gt);
-					Fcmp(from, from);
-					Mov(w0, 0x80000000);
-					Csel(to, to, w0, vc);
-				}
-				break;
-
-			case shop_cvt_i2f_n:
-			case shop_cvt_i2f_z:
-				Scvtf(regalloc.MapVRegister(op.rd), regalloc.MapRegister(op.rs1));
-				break;
-
-			default:
-				shil_chf[op.op](&op);
-				break;
-			}
-			regalloc.OpEnd(&op);
+			beginQueueGroup(i);
+			compileOp(i, optimise);
+			endQueueGroup(i);
 		}
 		if (BET_GET_CLS(block->BlockType) == BET_CLS_COND && !block->has_jcond)
 		{
-			// Deadcast: the condition of the exit in w29, as jcond leaves it (RelinkBlock): T, from its
+			// Deadcast: the condition of the exit in w29, as jcond leaves it (writeExits): T, from its
 			// register if it is in one. Pinned in w18, the exit tests it there (cbz/cbnz)
 			const shil_param t(reg_sr_T);
 			block->exitTestsT = pinnedRegs && regalloc.IsAllocg(t) && regalloc.MapRegister(t).Is(w18);
@@ -1170,23 +1686,83 @@ public:
 				else
 					Ldr(w29, sh4_context_mem_operand(&sh4ctx.sr.T));
 			}
+			else if (!block->oplist.empty())
+			{
+				// Deadcast: set by the block's last op, a comparison: the exit takes its flags, which nothing changes before it
+				const shil_opcode& last = block->oplist.back();
+				if (last.rd.is_reg() && last.rd._reg == reg_sr_T)
+					block->exitCond = compareCondition(last.op);
+			}
 		}
 		regalloc.Cleanup();
 
-		// Deadcast: the exit right after the body, then the code run out of line (the accesses' stubs, the slow
-		// paths, the failed checks): the body no longer branches over it to its exit, and runs on into it in
-		// the same cache lines. The exit never falls through; it keeps its size when relinked (RelinkBlock).
-		block->relink_offset = (u32)GetBuffer()->GetCursorOffset();
-		block->relink_data = 0;
-
-		RelinkBlock(block);
-
+		// Deadcast: the exit right after the body, in the same cache lines. Then, away from it, the code that rarely runs
+		// (the exits not to a linked block, the accesses' stubs, the slow paths, the failed checks): the blocks' code
+		// that does is next to each other, and the CPU's instruction cache holds that much more of it.
+		genExit(block);
+		if (timesliceNear.IsLinked())
+		{
+			Bind(&timesliceNear);
+			B(&timesliceOver);
+		}
+		if (fpuDisabledNear.IsLinked())
+		{
+			Bind(&fpuDisabledNear);
+			B(&fpuDisabled);
+		}
+		goToColdCode();
+		genExitAway(block);
+		genQueueGroupsSlow(optimise);
+		genPrefStubs();
 		genMmuAccessStubs();
 		genPrefSlowPaths();
 		genBlockChecksFailed();
 
 		Finalize();
 		jitWriteProtect(codeBuffer, true);
+	}
+
+	// Deadcast: a tbnz to code out of line, by a branch in the code buffer's islands (written by Finalize), else by near
+	void genRareBranch(const Register& reg, unsigned bit, Label& near, u32 *&island)
+	{
+		if (u32 *word = codeBuffer.islands(1))
+		{
+			vixl::ExactAssemblyScope scope(this, kInstructionSize);
+			const ptrdiff_t distance = word - GetCursorAddress<u32 *>();
+			if (distance >= -(1 << 13))
+			{
+				tbnz(reg, bit, distance);
+				island = word;
+				return;
+			}
+		}
+		Tbnz(reg, bit, &near);
+	}
+
+	// Deadcast: on in the chunk's other part (Sh4CodeBuffer::prepare). In the temporary buffer, right here
+	void goToColdCode()
+	{
+		hotSize = (u32)GetBuffer()->GetCursorOffset();
+		if (const u32 cold = codeBuffer.coldOffset())
+		{
+			verify(hotSize <= cold);
+			GetBuffer()->SkipTo(cold);
+		}
+	}
+
+	// Deadcast: the condition a comparison leaves T as, in the flags, else -1
+	static int compareCondition(shilop op)
+	{
+		switch (op)
+		{
+		case shop_test: case shop_seteq: case shop_fseteq: return eq;
+		case shop_setge: return ge;
+		case shop_setgt: case shop_fsetgt: return gt;
+		case shop_setae: return hs;
+		case shop_setab: return hi;
+		case shop_setpeq: return ne;
+		default: return -1;
+		}
 	}
 
 	// Deadcast: whether T, as op i leaves it, may be read: by a later op before one writes it, by an exception or a
@@ -1211,7 +1787,7 @@ public:
 			case shop_xtrct: case shop_fadd: case shop_fsub: case shop_fmul: case shop_fdiv: case shop_fabs:
 			case shop_fneg: case shop_fsqrt: case shop_fmac: case shop_fsrra: case shop_fsetgt: case shop_fseteq:
 			case shop_fsca: case shop_fipr: case shop_ftrv: case shop_cvt_f2i_t: case shop_cvt_i2f_n:
-			case shop_cvt_i2f_z:
+			case shop_cvt_i2f_z: case shop_frswap: case shop_div32u: case shop_div32s: case shop_div32p2: case shop_div1:
 				break;
 			default:
 				return true;
@@ -1394,6 +1970,22 @@ public:
 		EnsureCodeSize(start_instruction, write_memory_rewrite_size);
 	}
 
+	// Deadcast: an address: two instructions within 4 GB of the code cache, as the program's own data is (it is in it)
+	void genAddress(const Register& rd, const void *p)
+	{
+		const intptr_t target = reinterpret_cast<intptr_t>(p);
+		const intptr_t here = reinterpret_cast<intptr_t>(CC_RW2RX(GetCursorAddress<void *>()));
+		if (std::abs(target - here) >= (1ll << 32) - 1024 * 1024)
+		{
+			Mov(rd, target);
+			return;
+		}
+		vixl::ExactAssemblyScope scope(this, 2 * kInstructionSize);
+		const intptr_t pc = reinterpret_cast<intptr_t>(CC_RW2RX(GetCursorAddress<void *>()));
+		adrp(rd, (target >> 12) - (pc >> 12));
+		add(rd, rd, target & 0xfff);
+	}
+
 	void Mov_2ops(const Register& rd, uint64_t imm)
 	{
 		int ops = MoveImmediateHelper(this, rd, imm);
@@ -1402,284 +1994,112 @@ public:
 			Nop();
 	}
 
-	// Deadcast: a static block exit under the MMU (4 instructions, as the others): to the target block
-	// when linked, which checks the pc it is entered with, else through the link stub when it may be
-	// linked (mmu_canLink), else through the main loop.
-	void GenMmuStaticExit(RuntimeBlockInfo *block, u32 target, RuntimeBlockInfo *linked, DynaCode *linkStub)
+	// Deadcast: the block's exit, at its end. To known addresses: room for writeExits
+	void genExit(RuntimeBlockInfo *block)
 	{
-		if (linked != nullptr && linked->vaddr == target)
+		if (block->BlockType == BET_StaticIntr || block->BlockType == BET_DynamicIntr)
 		{
-			// Deadcast: its pc check passes: entered past it, the pc not stored. Nothing reads the context's
-			// pc before a block's exit stores it: its interrupt check, its accesses' exceptions and its
-			// interpreter fallbacks are given theirs (as without the MMU, whose linked exits store none)
-			GenBranch((DynaCode *)((u8 *)linked->code + (block->keepsFpu ? linked->fpuCheckSize : linked->pcCheckSize)));
-			Nop();
-			Nop();
-			Nop();
+			// Deadcast: SR written: an interrupt pending taken, out of line; seldom any
+			Ldr(w0, sh4_context_mem_operand(&sh4ctx.interrupt_pend));
+			Cbnz(w0, &interruptPending);
 		}
-		else if (linked != nullptr)
+		block->relink_offset = (u32)GetBuffer()->GetCursorOffset();
+		block->relink_data = 0;
+		if (const int exits = knownExits(block))
 		{
-			// entered at its pc check, which takes the pc from w29
-			Mov_2ops(w29, target);
-			GenBranch((DynaCode *)linked->code);
-			Nop();
+			block->relink_offset = reserveCode(exits);
+			return;
 		}
-		else if (sh4ctx.CpuRunning && !block->mmuNoLink && mmu_canLink(block->vaddr, target))
+		verify(BET_GET_CLS(block->BlockType) == BET_CLS_Dynamic);
+		// next_pc = *jdyn;
+		// Deadcast: in w29 only: no_update stores it when stopping, and whatever needs it is given it
+		if (!sh4ctx.CpuRunning)
+			GenBranch(arm64_no_update);
+		else if (!mmu_enabled())
 		{
-			GenCall(linkStub);
-			Nop();
-			Nop();
-			Nop();
+			genBlockTableLoad(w29);
+			Br(x0);
 		}
 		else
 		{
-			Mov_2ops(w29, target);
-			GenBranch(arm64_no_update);
-			Nop();
+			// Deadcast: the main loop's lookup in mmuDispatchCache, right here: the branch to the next
+			// block then is this exit's own, which the CPU predicts by itself
+			genDispatchLookup(&dynamicExitSlow);
+			Br(x0);
 		}
 	}
 
-	u32 RelinkBlock(RuntimeBlockInfo *block)
+	// Deadcast: room for writeExits, and where. The macro assembler may put its constants anywhere but there
+	u32 reserveCode(int instructions)
 	{
-		ptrdiff_t start_offset = GetBuffer()->GetCursorOffset();
-		// The CpuRunning tests are needed when transitioning to disabled mmu
-		switch (block->BlockType)
+		vixl::ExactAssemblyScope scope(this, instructions * kInstructionSize);
+		const u32 offset = (u32)GetBuffer()->GetCursorOffset();
+		for (int i = 0; i < instructions; i++)
+			nop();
+		return offset;
+	}
+
+	// Deadcast: the exit's part out of line
+	void genExitAway(RuntimeBlockInfo *block)
+	{
+		block->exitAwaySize = mmu_enabled() && mmuwin::current != nullptr ? DispatchExitSize : ExitAwaySize;
+		block->exitAway = reserveCode(knownExits(block) * block->exitAwaySize);
+		if (dynamicExitSlow.IsLinked())
 		{
-
-		case BET_StaticJump:
-		case BET_StaticCall:
-			// next_pc = block->BranchBlock;
-			if (mmu_enabled())
-			{
-				GenMmuStaticExit(block, block->BranchBlock, block->pBranchBlock, linkBlockGenericStub);
-				break;
-			}
-#ifndef NO_BLOCK_LINKING
-			if (block->pBranchBlock != NULL)
-			{
-				GenBranch((DynaCode *)block->pBranchBlock->code);
-				Nop();
-				Nop();
-				Nop();
-			}
-			else
-			{
-				if (!mmu_enabled() && sh4ctx.CpuRunning)
-				{
-					GenCall(linkBlockGenericStub);
-					Nop();
-					Nop();
-					Nop();
-				}
-				else
-#else
-			{
-#endif
-				{
-					Mov_2ops(w29, block->BranchBlock);
-					GenBranch(arm64_no_update);
-					Nop();
-				}
-			}
-			break;
-
-		case BET_Cond_0:
-		case BET_Cond_1:
-			{
-				// next_pc = next_pc_value;
-				// if (*jdyn == 0)
-				//   next_pc = branch_pc_value;
-
-				// Deadcast: the condition is in w29, from jcond or the block's end (compileBlock), or T in w18
-				// (exitTestsT)
-				Label branch_not_taken;
-				if (block->exitTestsT)
-				{
-					if (block->BlockType & 1)
-						Cbz(w18, &branch_not_taken);
-					else
-						Cbnz(w18, &branch_not_taken);
-				}
-				else
-				{
-					Cmp(w29, block->BlockType & 1);
-					B(ne, &branch_not_taken);
-				}
-				if (mmu_enabled())
-				{
-					GenMmuStaticExit(block, block->BranchBlock, block->pBranchBlock, linkBlockBranchStub);
-					Bind(&branch_not_taken);
-					GenMmuStaticExit(block, block->NextBlock, block->pNextBlock, linkBlockNextStub);
-					break;
-				}
-#ifndef NO_BLOCK_LINKING
-				if (block->pBranchBlock != NULL)
-				{
-					GenBranch((DynaCode *)block->pBranchBlock->code);
-					Nop();
-					Nop();
-					Nop();
-				}
-				else
-				{
-					if (!mmu_enabled() && sh4ctx.CpuRunning)
-					{
-						GenCall(linkBlockBranchStub);
-						Nop();
-						Nop();
-						Nop();
-					}
-					else
-#else
-				{
-#endif
-					{
-						Mov_2ops(w29, block->BranchBlock);
-						GenBranch(arm64_no_update);
-						Nop();
-					}
-				}
-
-				Bind(&branch_not_taken);
-
-#ifndef NO_BLOCK_LINKING
-				if (block->pNextBlock != NULL)
-				{
-					GenBranch((DynaCode *)block->pNextBlock->code);
-					Nop();
-					Nop();
-					Nop();
-				}
-				else
-				{
-					if (!mmu_enabled() && sh4ctx.CpuRunning)
-					{
-						GenCall(linkBlockNextStub);
-						Nop();
-						Nop();
-						Nop();
-					}
-					else
-#else
-				{
-#endif
-					{
-						Mov_2ops(w29, block->NextBlock);
-						GenBranch(arm64_no_update);
-						Nop();
-					}
-				}
-			}
-			break;
-
-		case BET_DynamicJump:
-		case BET_DynamicCall:
-		case BET_DynamicRet:
-			// next_pc = *jdyn;
-			// Deadcast: in w29 only: no_update stores it when stopping, and whatever needs it is given it
-			if (!mmu_enabled() && sh4ctx.CpuRunning)
-			{
-				ptrdiff_t start = GetBuffer()->GetCursorOffset();
-				// TODO Call no_update instead (and check CpuRunning less frequently?)
-				Sub(x2, x28, offsetof(Sh4RCB, cntx));	// 3 ops
-				Ubfx(w1, w29, 1, FPCB_BITS);
-				Ldr(x0, MemOperand(x2, x1, LSL, 3));	// Get block entry point
-				Br(x0);
-				// sadly no any easy way to check this at compile time
-				verify(GetBuffer()->GetCursorOffset() - start == 6 * 4);
-			}
-			else if (mmu_enabled() && sh4ctx.CpuRunning)
-			{
-				// Deadcast: the main loop's lookup in mmuDispatchCache, right here: the branch to the next
-				// block then is this exit's own, which the CPU predicts by itself
-				const ptrdiff_t start = GetBuffer()->GetCursorOffset();
-				Label slow;
-				Tst(w29, 1);
-				B(&slow, ne);
-				genDispatchEntry();
-				Ldr(w3, MemOperand(x2));
-				Cmp(w3, w29);
-				B(&slow, ne);
-				Ldr(x0, MemOperand(x2, offsetof(MmuDispatchEntry, code)));
-				Br(x0);
-				Bind(&slow);
-				GenBranch(arm64_no_update);
-				// Deadcast: the out of line code follows the exit, which keeps one size (MmuDynamicExitSize)
-				verify(GetBuffer()->GetCursorOffset() - start <= MmuDynamicExitSize * 4);
-				while (GetBuffer()->GetCursorOffset() - start < MmuDynamicExitSize * 4)
-					Nop();
-			}
-			else
-			{
-				GenBranch(arm64_no_update);
-				for (int i = 0 ; i < (mmu_enabled() ? MmuDynamicExitSize - 1 : 5); i++)
-					Nop();
-			}
-
-			break;
-
-		case BET_DynamicIntr:
-		case BET_StaticIntr:
+			Bind(&dynamicExitSlow);
+			GenBranch(arm64_no_update);
+		}
+		if (interruptPending.IsLinked())
+		{
+			Bind(&interruptPending);
 			if (block->BlockType == BET_StaticIntr)
-				// next_pc = next_pc_value;
 				Mov(w29, block->NextBlock);
 			// else next_pc = *jdyn (already in w29)
-
 			Str(w29, sh4_context_mem_operand(&sh4ctx.pc));
-
 			GenCallRuntime(UpdateINTC);
-
 			Ldr(w29, sh4_context_mem_operand(&sh4ctx.pc));
 			GenBranch(arm64_no_update);
-
-			break;
-
-		default:
-			die("Invalid block end type");
 		}
+	}
 
-		return GetBuffer()->GetCursorOffset() - start_offset;
+	// Deadcast: x0: the block table's code for the pc in reg: by its bits 1-24 (FPCB_BITS), counted back from the
+	// table's end, where the context is. w1 scratch
+	void genBlockTableLoad(const Register& reg)
+	{
+		static_assert(offsetof(Sh4RCB, cntx) == offsetof(Sh4RCB, fpcb) + sizeof(Sh4RCB::fpcb));
+		Lsr(w1, reg, 1);
+		Orr(w1, w1, ~(u32)FPCB_MASK);
+		Ldr(x0, MemOperand(x28, w1, SXTW, 3));
 	}
 
 	void Finalize(bool rewrite = false)
 	{
-		Label code_end;
-		Bind(&code_end);
-
 		FinalizeCode();
-
-		if (!rewrite)
+		u8 *start = GetBuffer()->GetStartAddress<u8 *>();
+		const u32 end = (u32)GetBuffer()->GetCursorOffset();
+		if (rewrite)
 		{
-			block->code = GetBuffer()->GetStartAddress<DynarecCodeEntryPtr>();
-			block->host_code_size = GetBuffer()->GetSizeInBytes();
-			block->host_opcodes = GetLabelAddress<u32*>(&code_end) - GetBuffer()->GetStartAddress<u32*>();
-
-			codeBuffer.advance(block->host_code_size);
+			flushCode(start, start + end);
+			return;
 		}
-
-		// Flush and invalidate caches
-		virtmem::flush_cache(
-			CC_RW2RX(GetBuffer()->GetStartAddress<void*>()), CC_RW2RX(GetBuffer()->GetEndAddress<void*>()),
-			GetBuffer()->GetStartAddress<void*>(), GetBuffer()->GetEndAddress<void*>());
-#if 0
-		if (rewrite && block != NULL)
-		{
-			INFO_LOG(DYNAREC, "BLOCK %08x", block->vaddr);
-			Instruction* instr_start = (Instruction*)block->code;
-//			Instruction* instr_end = GetLabelAddress<Instruction*>(&code_end);
-			Instruction* instr_end = (Instruction*)((u8 *)block->code + block->host_code_size);
-			Decoder decoder;
-			Disassembler disasm;
-			decoder.AppendVisitor(&disasm);
-			Instruction* instr;
-			for (instr = instr_start; instr < instr_end; instr += kInstructionSize) {
-				decoder.Decode(instr);
-				INFO_LOG(DYNAREC, "VIXL  %p:  %s",
-						   reinterpret_cast<void*>(instr),
-						   disasm.GetOutput());
+		// Deadcast: both parts (goToColdCode), one after the other in the temporary buffer
+		const u32 cold = codeBuffer.coldOffset();
+		block->code = GetBuffer()->GetStartAddress<DynarecCodeEntryPtr>();
+		block->host_code_size = cold == 0 ? end : hotSize;
+		block->coldOffset = cold;
+		block->coldSize = cold == 0 ? 0 : end - cold;
+		block->host_opcodes = (block->host_code_size + block->coldSize) / kInstructionSize;
+		writeExits(block, sh4ctx);
+		for (auto [island, label] : { std::pair(timesliceIsland, &timesliceOver), std::pair(fpuIsland, &fpuDisabled) })
+			if (island != nullptr)
+			{
+				*island = branchTo(island, start + label->GetLocation());
+				flushCode(island, island + 1);
 			}
-		}
-#endif
+		flushCode(start, start + block->host_code_size);
+		if (block->coldSize != 0)
+			flushCode(start + cold, start + end);
+		codeBuffer.advance(block->host_code_size, block->coldSize);
 	}
 
 	void GenMainloop()
@@ -1694,6 +2114,8 @@ public:
 		Label lightThunkLabel;
 		Label sqFlushLabel;
 		Label sqFlushMmuLabel;
+		Label srSyncLabel;
+		Label fpscrSyncLabel;
 		if (pinnedRegs)
 		{
 			for (uintptr_t f : { reinterpret_cast<uintptr_t>(addrspace::read8SX32), reinterpret_cast<uintptr_t>(addrspace::read16SX32),
@@ -1710,12 +2132,8 @@ public:
 			pendingCallThunk = &callThunkLabel;
 		}
 
-		// int arm64_intc_sched(u32 pc, int cycle_counter)
-		arm64_intc_sched = GetCursorAddress<DynaCode *>();
-		verify((void *)arm64_intc_sched == codeBuffer.getBase());
-		B(&intc_sched);
-
 		// Not yet compiled block stub
+		verify(GetCursorAddress<void *>() == codeBuffer.getBase());
 		// WARNING: this function must be at a fixed address, or transitioning to mmu will fail (switch)
 		rdv_SetFailedToFindBlockHandler((void (*)())CC_RW2RX(GetCursorAddress<uintptr_t>()));
 		// Deadcast: the pc in w29 (no exit stores it), in both modes; w29 then the pc the code is for (an
@@ -1817,9 +2235,7 @@ public:
 		Cbz(w0, &stopAtPc);
 		if (!mmu_enabled())
 		{
-			Sub(x2, x28, offsetof(Sh4RCB, cntx));
-			Ubfx(w1, w29, 1, FPCB_BITS);
-			Ldr(x0, MemOperand(x2, x1, LSL, 3));
+			genBlockTableLoad(w29);
 			Br(x0);
 		}
 		else
@@ -1827,17 +2243,12 @@ public:
 			// Deadcast: pcs are looked up inline in the dispatch cache (genDispatchEntry): user space and P1/P2
 			// alike. Not there, through the block table: P1/P2 by their own address, user space through the
 			// code page table; then cached. Odd pcs, P3/P4 and uncached pages take bm_GetCodeByVAddr.
-			Label notCached, notInLut, keep, untranslated, fpcb;
-			Tst(w29, 1);
-			B(&notInLut, ne);
-			genDispatchEntry();
-			Ldr(w3, MemOperand(x2));
-			Cmp(w3, w29);
-			B(&notCached, ne);
-			Ldr(x0, MemOperand(x2, offsetof(MmuDispatchEntry, code)));
+			Label notCached, notInLut, keep, untranslated, blockTable;
+			genDispatchLookup(&notCached);
 			Br(x0);
 
 			Bind(&notCached);	// x2: the entry for this pc
+			Tbnz(w29, 0, &notInLut);
 			And(w1, w29, 0xC0000000);
 			Cmp(w1, 0x80000000);
 			B(&untranslated, eq);
@@ -1863,14 +2274,12 @@ public:
 			Add(x1, x1, Operand(w29, UXTW));
 			Mov(x3, reinterpret_cast<uintptr_t>(addrspace::ram_base));
 			Sub(x1, x1, x3);
-			B(&fpcb);
+			B(&blockTable);
 			// P1 and P2 pcs, untranslated: the block table by the pc itself, as without the MMU
 			Bind(&untranslated);
 			Mov(w1, w29);
-			Bind(&fpcb);
-			Sub(x3, x28, offsetof(Sh4RCB, cntx));
-			Ubfx(w1, w1, 1, FPCB_BITS);
-			Ldr(x0, MemOperand(x3, x1, LSL, 3));
+			Bind(&blockTable);
+			genBlockTableLoad(w1);
 			// a block not compiled yet is not kept: its code is about to change
 			Mov(x3, reinterpret_cast<uintptr_t>(ngen_FailedToFindBlock));
 			Cmp(x0, x3);
@@ -1930,37 +2339,41 @@ public:
 		//
 		// int arm64_intc_sched(u32 pc, u32 cycle_counter)
 		//
-		Bind(&intc_sched);	// w0 is pc, w1 is cycle_counter
-
-		Str(w0, sh4_context_mem_operand(&sh4ctx.pc));
+		// Deadcast: with the registers pinned the counter is w7 (the thunks keep the context's in step with it), there
+		// and back; else w1, back in w0. The context gets the pc where it is read: stopping, or an event due.
+		// UpdateSystem_INTC's common case right here, no call: the timeslice taken off sh4_sched_next, no
+		// event due and no interrupt pending
+		const Register counter = pinnedRegs ? w7 : w1;
+		Label due, stopped;
+		Bind(&intc_sched);
 		// Add timeslice to cycle counter
-		Add(w1, w1, SH4_TIMESLICE);
-		// Deadcast: pinned, the counter is w7 (the thunks keep the context's in step with it)
-		if (pinnedRegs)
-			Mov(w7, w1);
-		else
-			Str(w1, sh4_context_mem_operand(&sh4ctx.cycle_counter));
-		Ldr(w0, sh4_context_mem_operand(&sh4ctx.CpuRunning));
-		Cbz(w0, &end_mainloop);
-		// Deadcast: UpdateSystem_INTC's common case right here, no call: the timeslice taken off
-		// sh4_sched_next, no event due and no interrupt pending
-		Label due;
-		Ldr(w2, sh4_context_mem_operand(&sh4ctx.sh4_sched_next));
-		Subs(w2, w2, SH4_TIMESLICE);
-		Str(w2, sh4_context_mem_operand(&sh4ctx.sh4_sched_next));
+		Add(counter, counter, SH4_TIMESLICE);
+		if (!pinnedRegs)
+			Str(counter, sh4_context_mem_operand(&sh4ctx.cycle_counter));
+		Ldr(w16, sh4_context_mem_operand(&sh4ctx.CpuRunning));
+		Cbz(w16, &stopped);
+		// both at once: sh4_sched_next, interrupt_pend above it
+		static_assert(offsetof(Sh4Context, interrupt_pend) == offsetof(Sh4Context, sh4_sched_next) + 4
+				&& offsetof(Sh4Context, sh4_sched_next) % 8 == 0);
+		Ldr(x2, sh4_context_mem_operand(&sh4ctx.sh4_sched_next));
+		Subs(w3, w2, SH4_TIMESLICE);
+		Lsr(x2, x2, 32);
+		Str(w3, sh4_context_mem_operand(&sh4ctx.sh4_sched_next));
 		B(&due, mi);
-		Ldr(w2, sh4_context_mem_operand(&sh4ctx.interrupt_pend));
 		Cbnz(w2, &due);
-		Mov(w0, w1);
+		if (!pinnedRegs)
+			Mov(w0, counter);
 		Ret();
+		Bind(&stopped);
+		Str(w0, sh4_context_mem_operand(&sh4ctx.pc));
+		B(&end_mainloop);
 		Bind(&due);
+		Str(w0, sh4_context_mem_operand(&sh4ctx.pc));
 		Mov(x29, lr);				// Save link register in case we return
 		GenCallRuntime(UpdateSystem_INTC_due);
 		Cbnz(w0, &do_interrupts);
 		Mov(lr, x29);
-		if (pinnedRegs)
-			Mov(w0, w7);
-		else
+		if (!pinnedRegs)
 			Ldr(w0, sh4_context_mem_operand(&sh4ctx.cycle_counter));
 		Ret();
 
@@ -2065,40 +2478,12 @@ public:
 			// Deadcast: a store queue's flush, w0 the address (pref, in the store queues' area). To the
 			// TA's polygon FIFO (sqTaRegionsUpdate), as ta_vtx_data32 does: the 32 bytes copied to the
 			// TA's data, a step of its state machine, its handler called only for a transition to
-			// handle. Anything else, or the TA's data at its start or full, through the handler.
-			// the TA's polygon FIFO fed the 32 bytes of the store queue w0 (its bit 5) names; at its
-			// start, full or without a context, to slow; a transition to handle, to handle (w3)
+			// handle. Anything else, or the TA's data full, through the handler.
+			// a transition to handle, to handle (w3); without a context or full, to slow
 			auto genTaFifo = [this](Label& slow, Label& handle) {
-				Mov(x2, reinterpret_cast<uintptr_t>(taContext));
-				Ldr(x2, MemOperand(x2));
-				Cbz(x2, &slow);
-				Mov(x2, reinterpret_cast<uintptr_t>(taDataWrite));
-				Ldr(x3, MemOperand(x2));
-				Ldr(x16, MemOperand(x2, taDataRootOffset));
-				Sub(x17, x3, x16);
-				Cbz(x17, &slow);
-				Mov(x16, taDataSize - 64);
-				Cmp(x17, x16);
-				B(&slow, hs);
-				// the store queue: sq_buffer, at the context's start
-				Ubfx(w1, w0, 5, 1);
-				Add(x1, x28, Operand(x1, LSL, 5));
-				Ldp(q0, q1, MemOperand(x1));
-				Stp(q0, q1, MemOperand(x3));
-				Add(x3, x3, 32);
-				Str(x3, MemOperand(x2));
-				// state_in = (state << 8) | (pcw.ParaType << 5) | ((pcw.obj_ctrl >> 2) & 31)
-				Ldr(w16, MemOperand(x1));
-				Mov(x17, reinterpret_cast<uintptr_t>(ta_fsm));
-				Ldrb(w3, MemOperand(x17, 2048));
-				Lsr(w2, w16, 29);
-				Ubfx(w16, w16, 2, 5);
-				Orr(w16, w16, Operand(w2, LSL, 5));
-				Orr(w16, w16, Operand(w3, LSL, 8));
-				Ldrb(w3, MemOperand(x17, x16));
-				Strb(w3, MemOperand(x17, 2048));
-				Tst(w3, 0xF0);
-				B(&handle, ne);
+				static_assert(offsetof(TaFeed, tad) == offsetof(TaFeed, limit) + 8 && offsetof(tad_context, thd_data) == 0);
+				genAddress(x2, taFeed.fsm);
+				arm64seq::feedTa(*this, (int)offsetof(TaFeed, limit) - (int)offsetof(TaFeed, fsm), 2048, &slow, &handle);
 			};
 			Bind(&sqFlushLabel);
 			{
@@ -2116,7 +2501,7 @@ public:
 				B(&lightThunkLabel);
 				// Deadcast: a store queue area remapped to main RAM (sqRamRegions): the 32 bytes straight there
 				Bind(&ram);
-				Mov(x2, reinterpret_cast<uintptr_t>(sqRamRegions));
+				genAddress(x2, sqRamRegions);
 				Ldr(x2, MemOperand(x2, x1, LSL, 3));
 				Cbz(x2, &slow);
 				And(w3, w0, 0xFFFE0);
@@ -2136,9 +2521,9 @@ public:
 				Bind(&sqFlushMmuLabel);
 				Label slow, handle;
 				// the physical address, as sqWriteMmuTry: from the ASID's last store queue page
-				Mov(x2, reinterpret_cast<uintptr_t>(&CCN_PTEH));
+				genAddress(x2, &CCN_PTEH);
 				Ldrb(w1, MemOperand(x2));
-				Mov(x2, reinterpret_cast<uintptr_t>(sqPages));
+				genAddress(x2, sqPages);
 				Add(x2, x2, Operand(x1, LSL, 3));
 				static_assert(sizeof(SqPage) == 8 && offsetof(SqPage, vpage) == 0 && offsetof(SqPage, ppage) == 4);
 				Ldp(w1, w3, MemOperand(x2));
@@ -2188,6 +2573,36 @@ public:
 				B(&lightThunkLabel);
 			}
 
+			// Deadcast: SR and FPSCR as just written, in C only for a change of register bank, or of rounding
+			const auto offset = [this](const void *p) { return (int)((const u8 *)p - (const u8 *)&sh4ctx); };
+			const arm64seq::StatusOffsets offsets { offset(&sh4ctx.sr.status), offset(&sh4ctx.old_sr.status), offset(&sh4ctx.fpscr),
+					offset(&sh4ctx.old_fpscr), offset(&sh4ctx.interrupt_pend) };
+			Bind(&srSyncLabel);
+			{
+				static_assert(offsetof(InterruptState, pend) == 64 && offsetof(InterruptState, enabled) == 68
+						&& offsetof(InterruptState, srMask) == 72);
+				Label slow;
+				genAddress(x1, &interruptState);
+				arm64seq::syncSr(*this, offsets, &slow);
+				Ret();
+				Bind(&slow);
+				Mov(x16, reinterpret_cast<uintptr_t>(UpdateSR));
+				B(&callThunkLabel);
+			}
+			Bind(&fpscrSyncLabel);
+			{
+				Label slow, swap;
+				arm64seq::syncFpscr(*this, offsets, &slow, &swap);
+				Ret();
+				Bind(&swap);
+				arm64seq::swapBank(*this, 16, offsetof(Sh4Context, xf));
+				Ret();
+				Bind(&slow);
+				Mov(x0, x28);
+				Mov(x16, reinterpret_cast<uintptr_t>(Sh4Context::UpdateFPSCR));
+				B(&callThunkLabel);
+			}
+
 			pendingThunks = nullptr;
 			pendingCallThunk = nullptr;
 			Bind(&callThunkLabel);
@@ -2208,6 +2623,7 @@ public:
 		verify(unwindSize <= 128);
 
 		arm64_no_update = GetLabelAddress<DynaCode *>(&no_update);
+		arm64_intc_sched = GetLabelAddress<DynaCode *>(&intc_sched);
 		handleException = (void (*)())CC_RW2RX(GetLabelAddress<uintptr_t>(&handleExceptionLabel));
 		blockCheckFail = GetLabelAddress<DynaCode *>(&blockCheckFailLabel);
 		writeStoreQueue32 = GetLabelAddress<DynaCode *>(&writeStoreQueue32Label);
@@ -2217,8 +2633,12 @@ public:
 		lightThunk = nullptr;
 		sqFlush = nullptr;
 		sqFlushMmu = nullptr;
+		srSync = nullptr;
+		fpscrSync = nullptr;
 		if (pinnedRegs)
 		{
+			srSync = GetLabelAddress<DynaCode *>(&srSyncLabel);
+			fpscrSync = GetLabelAddress<DynaCode *>(&fpscrSyncLabel);
 			callThunk = GetLabelAddress<DynaCode *>(&callThunkLabel);
 			lightThunk = GetLabelAddress<DynaCode *>(&lightThunkLabel);
 			sqFlush = GetLabelAddress<DynaCode *>(&sqFlushLabel);
@@ -2493,31 +2913,32 @@ private:
 	void genLightThunk(uintptr_t function)
 	{
 		inThunk = true;
-		Stp(x4, x5, MemOperand(sp, -240, PreIndex));
-		Stp(x6, x7, MemOperand(sp, 16));
+		// Deadcast: x16 holds the function (genThunk)
+		UseScratchRegisterScope temps(this);
+		temps.ExcludeAll();
+		// Deadcast: 32 bits each, all they hold: a pair of them is one load, not two
+		// (but x4, which may be a pointer: QueueGroup)
+		Stp(w5, w6, MemOperand(sp, -128, PreIndex));
+		Str(w18, MemOperand(sp, 8));
 		// Deadcast: the cycle counter (w7) where C reads and changes it
 		Str(w7, sh4_context_mem_operand(&sh4ctx.cycle_counter));
-		Stp(x8, x9, MemOperand(sp, 32));
-		Stp(x10, x11, MemOperand(sp, 48));
-		Stp(x12, x13, MemOperand(sp, 64));
-		Stp(x14, x15, MemOperand(sp, 80));
-		Stp(x18, x30, MemOperand(sp, 96));
+		for (int i = 8; i < 16; i += 2)
+			Stp(Register(i, 32), Register(i + 1, 32), MemOperand(sp, 16 + (i - 8) * 4));
+		Stp(x30, x4, MemOperand(sp, 48));
 		// Deadcast: and FR0-FR15 (s16-s31)
 		for (int i = 0; i < 16; i += 2)
-			Stp(VRegister(16 + i, 64), VRegister(17 + i, 64), MemOperand(sp, 112 + i * 8));
+			Stp(VRegister(16 + i, 32), VRegister(17 + i, 32), MemOperand(sp, 64 + i * 4));
 		if (function == 0)
 			Blr(x16);
 		else
 			GenCallRuntime((void (*)())function);
 		for (int i = 0; i < 16; i += 2)
-			Ldp(VRegister(16 + i, 64), VRegister(17 + i, 64), MemOperand(sp, 112 + i * 8));
-		Ldp(x18, x30, MemOperand(sp, 96));
-		Ldp(x14, x15, MemOperand(sp, 80));
-		Ldp(x12, x13, MemOperand(sp, 64));
-		Ldp(x10, x11, MemOperand(sp, 48));
-		Ldp(x8, x9, MemOperand(sp, 32));
-		Ldp(x6, x7, MemOperand(sp, 16));
-		Ldp(x4, x5, MemOperand(sp, 240, PostIndex));
+			Ldp(VRegister(16 + i, 32), VRegister(17 + i, 32), MemOperand(sp, 64 + i * 4));
+		Ldp(x30, x4, MemOperand(sp, 48));
+		for (int i = 8; i < 16; i += 2)
+			Ldp(Register(i, 32), Register(i + 1, 32), MemOperand(sp, 16 + (i - 8) * 4));
+		Ldr(w18, MemOperand(sp, 8));
+		Ldp(w5, w6, MemOperand(sp, 128, PostIndex));
 		Ldr(w7, sh4_context_mem_operand(&sh4ctx.cycle_counter));
 		Ret();
 		inThunk = false;
@@ -2527,17 +2948,20 @@ private:
 	void genThunk(uintptr_t function)
 	{
 		inThunk = true;
+		// Deadcast: x16 holds the function: no macro may take it as its scratch (vixl then stops)
+		UseScratchRegisterScope temps(this);
+		temps.ExcludeAll();
 		const int save = offsetof(Sh4Context, jitSave);
 		Str(x30, MemOperand(x28, save));
-		Stp(x4, x5, MemOperand(x28, save + 16));
-		Str(x6, MemOperand(x28, save + 32));
+		Stp(x4, x5, MemOperand(x28, save + 16));	// (out of a pair of w's reach)
+		Str(w6, MemOperand(x28, save + 32));
 		genPinnedStore();
 		if (function == 0)
 			Blr(x16);
 		else
 			GenCallRuntime((void (*)())function);
 		genPinnedLoad();
-		Ldr(x6, MemOperand(x28, save + 32));
+		Ldr(w6, MemOperand(x28, save + 32));
 		Ldp(x4, x5, MemOperand(x28, save + 16));
 		Ldr(x30, MemOperand(x28, save));
 		Ret();
@@ -2609,6 +3033,8 @@ private:
 		std::vector<Arm64RegAlloc::DirtyReg> dirty;	// to write back first (regalloc.mmuDirty)
 		u32 size = 0;
 		CPURegister data;
+		VRegister first, second;	// an FP pair's: apart in the access (ldp, stp), together in data for the stub
+		int matrix;			// matrixLoaded, to load again after a call
 	};
 	std::list<MmuAccess> mmuAccesses;
 
@@ -2627,6 +3053,7 @@ private:
 		access.pc = block->vaddr + op.guest_offs - (op.delay_slot ? 2 : 0);
 		access.site = block->vaddr + op.guest_offs;
 		access.dirty = regalloc.mmuDirty;
+		access.matrix = matrixLoaded;
 		return access;
 	}
 
@@ -2647,6 +3074,16 @@ private:
 			Mov(x2, reinterpret_cast<uintptr_t>(mmuDispatchCache));
 		genDispatchIndex(w1);
 		Add(x2, x2, Operand(x1, LSL, 4));
+	}
+	// Deadcast: x0: its code if it is that pc's, else to notCached, x2 its entry. An odd pc is never there: an entry
+	// emptied holds one whose entry is another (MmuDispatchEntry::empty)
+	void genDispatchLookup(Label *notCached)
+	{
+		genDispatchEntry();
+		static_assert(offsetof(MmuDispatchEntry, vaddr) == 0 && offsetof(MmuDispatchEntry, code) == 8);
+		Ldp(x3, x0, MemOperand(x2));
+		Cmp(w3, w29);
+		B(notCached, ne);
 	}
 
 	void genReloadWindow()
@@ -2704,6 +3141,8 @@ private:
 		for (MmuAccess& access : mmuAccesses)
 		{
 			Bind(&access.stub);
+			if (access.write && access.second.IsValid())
+				Zip1(v0.V2S(), VRegister(access.first.GetCode(), 64).V2S(), VRegister(access.second.GetCode(), 64).V2S());
 			if (access.write && access.size >= 4)
 			{
 				// the store queues (vertices for the TA), written here: sq_buffer, at the context's start
@@ -2777,6 +3216,7 @@ private:
 					}
 					genReadResult(access);
 				}
+				genReloadMatrix(access.matrix);
 				B(&access.next);
 				block->mmuStubs.emplace_back(access.accessOffset, (u32)access.stub.GetLocation());
 				block->mmuSites.push_back(access.site);
@@ -2834,6 +3274,7 @@ private:
 				}
 				genReadResult(access);
 			}
+			genReloadMatrix(access.matrix);
 			B(&access.next);
 			block->mmuStubs.emplace_back(access.accessOffset, (u32)access.stub.GetLocation());
 			block->mmuSites.push_back(access.site);
@@ -2860,7 +3301,11 @@ private:
 	void genReadResult(const MmuAccess& access)
 	{
 		if (pairData(access))
+		{
 			Fmov(VRegister(access.data.GetCode(), 64), x0);
+			if (access.second.IsValid())
+				Mov(access.second, VRegister(access.data.GetCode(), 128).V4S(), 1);
+		}
 		else if (access.data.IsVRegister())
 			Fmov(VRegister(access.data.GetCode(), 32), w0);
 		else if (access.size != 8 && access.data.GetCode() != 0)
@@ -2990,17 +3435,18 @@ private:
 			}
 			if (mmu != nullptr && op.size == 8 && regalloc.IsAllocf(op.rd))
 			{
-				// Deadcast: an FP pair (fmov.d, or two fmov.s merged): ldr d into its first register, the
-				// second from lane 1, no trip through x0 (the stub leaves the 64 bits in that D register too)
+				// Deadcast: an FP pair (fmov.d, or two fmov.s merged): each half straight into its register (the stub
+				// has the 64 bits in the first's D register, and splits them)
 				const VRegister first = regalloc.MapVRegister(op.rd, 0);
 				const VRegister second = regalloc.MapVRegister(op.rd, 1);
 				const VRegister d = VRegister(first.GetCode(), 64);
+				Add(x3, x27, Operand(raddr, UXTW));
 				mmu->accessOffset = (u32)GetBuffer()->GetCursorOffset();
-				Ldr(d, MemOperand(x27, raddr, UXTW));
+				Ldp(first, second, MemOperand(x3));
 				Bind(&mmu->next);
 				mmu->size = 8;
 				mmu->data = d;
-				Mov(second, VRegister(first.GetCode(), 128).V4S(), 1);
+				mmu->second = second;
 				return;
 			}
 			if (mmu != nullptr)
@@ -3069,6 +3515,19 @@ private:
 			host_reg_to_shil_param(op.rd, w0);
 		else
 			host_reg_to_shil_param(op.rd, x0);
+	}
+
+	// Deadcast: a hardware register's handler, at an address known here: the light thunk, as for one found at run time
+	// (addrspace::read32 and the others)
+	void genHandlerCall(void *handler)
+	{
+		if (!pinnedRegs)
+		{
+			GenCallRuntime((void (*)())handler);
+			return;
+		}
+		Mov(x16, reinterpret_cast<uintptr_t>(handler));
+		GenCall(lightThunk);
 	}
 
 	bool GenReadMemoryImmediate(const shil_opcode& op)
@@ -3149,14 +3608,14 @@ private:
 			{
 				// Need to call the handler twice
 				Mov(w0, addr);
-				GenCallRuntime((void (*)())ptr);
+				genHandlerCall(ptr);
 				if (regalloc.IsAllocf(op.rd))
 					Fmov(regalloc.MapVRegister(op.rd, 0), w0);
 				else
 					Str(w0, sh4_context_mem_operand(op.rd._reg));
 
 				Mov(w0, addr + 4);
-				GenCallRuntime((void (*)())ptr);
+				genHandlerCall(ptr);
 				if (regalloc.IsAllocf(op.rd))
 					Fmov(regalloc.MapVRegister(op.rd, 1), w0);
 				else
@@ -3169,12 +3628,12 @@ private:
 				switch(op.size)
 				{
 				case 1:
-					GenCallRuntime((void (*)())ptr);
+					genHandlerCall(ptr);
 					Sxtb(w0, w0);
 					break;
 
 				case 2:
-					GenCallRuntime((void (*)())ptr);
+					genHandlerCall(ptr);
 					Sxth(w0, w0);
 					break;
 
@@ -3187,11 +3646,11 @@ private:
 						Mov(w0, w3);
 						B(&done);
 						Bind(&slow);
-						GenCallRuntime((void (*)())ptr);
+						genHandlerCall(ptr);
 						Bind(&done);
 					}
 					else
-						GenCallRuntime((void (*)())ptr);
+						genHandlerCall(ptr);
 					break;
 
 				default:
@@ -3250,7 +3709,7 @@ private:
 
 	void GenWriteMemory(const shil_opcode& op, size_t opid, bool optimise)
 	{
-		if (GenWriteMemoryImmediate(op, optimise))
+		if (genQueueGroupStore(op, opid) || GenWriteMemoryImmediate(op, optimise))
 			return;
 
 		if (compactMemAccess(op, optimise))
@@ -3259,6 +3718,20 @@ private:
 			const Register& raddr = GenMemAddr(op);
 			MmuAccess *mmu = windowAccesses() ? &genMmuAccess(op, 1, raddr) : nullptr;
 			CPURegister data = w1;
+			const bool toQueue = mmu != nullptr && op.size >= 4 && sqStoreSites.count(block->vaddr + op.guest_offs) != 0;
+			if (op.size == 8 && mmu != nullptr && regalloc.IsAllocf(op.rs2) && !toQueue)
+			{
+				// Deadcast: an FP pair, each half straight from its register (the stub puts them together in d0)
+				mmu->first = regalloc.MapVRegister(op.rs2, 0);
+				mmu->second = regalloc.MapVRegister(op.rs2, 1);
+				Add(x3, x27, Operand(raddr, UXTW));
+				mmu->accessOffset = (u32)GetBuffer()->GetCursorOffset();
+				Stp(mmu->first, mmu->second, MemOperand(x3));
+				Bind(&mmu->next);
+				mmu->size = 8;
+				mmu->data = d0;
+				return;
+			}
 			if (op.size == 8 && mmu != nullptr && regalloc.IsAllocf(op.rs2))
 			{
 				// Deadcast: an FP pair: its two registers zipped into d0, stored with str d (the stubs take it there)
@@ -3277,7 +3750,7 @@ private:
 			else
 				shil_param_to_host_reg(op.rs2, w1);
 			// (under the MMU too: the store queues are in P4, never translated)
-			if (mmu != nullptr && op.size >= 4 && sqStoreSites.count(block->vaddr + op.guest_offs) != 0)
+			if (toQueue)
 			{
 				// Deadcast: a store seen writing to the store queues: straight to sq_buffer (the context's start);
 				// another address through its stub
@@ -3436,12 +3909,12 @@ private:
 			if (op.size == 8)
 			{
 				// Need to call the handler twice
-				GenCallRuntime((void (*)())ptr);
+				genHandlerCall(ptr);
 
 				Mov(w0, addr + 4);
 				shil_param_to_host_reg(op.rs2, x1);
 				Lsr(x1, x1, 32);
-				GenCallRuntime((void (*)())ptr);
+				genHandlerCall(ptr);
 			}
 			else
 			{
@@ -3449,7 +3922,7 @@ private:
 					Uxtb(w1, w1);
 				else if (op.size == 2)
 					Uxth(w1, w1);
-				GenCallRuntime((void (*)())ptr);
+				genHandlerCall(ptr);
 			}
 			if (mmu_enabled())
 				// Deadcast: it may have written PTEH, changing the ASID and its window
@@ -3509,7 +3982,7 @@ private:
 		{
 			// Verify that pc == block->vaddr
 			// Deadcast: inline, the failure out of line (genBlockChecksFailed); a linked exit to this
-			// vaddr enters past it (GenMmuStaticExit)
+			// vaddr enters past it (linkedEntry)
 			// Deadcast: the pc in w29, where every entry at a block's start has it (no_update, the exits,
 			// the stubs after their calls); nothing stores it in the context on the way
 			Mov(w0, block->vaddr);
@@ -3576,8 +4049,8 @@ private:
 			// Verify that the FPU is enabled
 			// Deadcast: inline, the exception out of line (genBlockChecksFailed)
 			Ldr(w3, sh4_context_mem_operand(&sh4ctx.sr.status));
-			Tbnz(w3, 15, &fpuDisabled);	// SR.FD
-			// a linked exit from a block that checked it and changes no SR enters past it (GenMmuStaticExit);
+			genRareBranch(w3, 15, fpuDisabledNear, fpuIsland);	// SR.FD
+			// a linked exit from a block that checked it and changes no SR enters past it (linkedEntry);
 			// not past the code check, which every entry makes
 			if (!force_checks)
 				block->fpuCheckSize = (u32)GetBuffer()->GetCursorOffset();
@@ -3587,17 +4060,14 @@ private:
 	// Deadcast: where CheckBlock's checks go when they fail, at the end of the block, gone around
 	void genBlockChecksFailed()
 	{
-		if (!pcCheckFailed.IsLinked() && !fpuDisabled.IsLinked() && !timesliceOver.IsLinked())
-			return;
-		if (timesliceOver.IsLinked())
+		if (timesliceOver.IsLinked() || timesliceIsland != nullptr)
 		{
 			// the scheduler's turn (arm64_intc_sched), its new count in w1 (in w7 when pinned), then back
 			Bind(&timesliceOver);
 			Mov(w0, block->vaddr);
-			if (pinnedRegs)
-				Mov(w1, w7);
 			GenCall(arm64_intc_sched);
-			Mov(pinnedRegs ? w7 : w1, w0);
+			if (!pinnedRegs)
+				Mov(w1, w0);
 			B(&cyclesRemaining);
 		}
 		if (pcCheckFailed.IsLinked())
@@ -3608,7 +4078,7 @@ private:
 			Mov(w0, block->addr);
 			GenBranch(blockCheckFail);
 		}
-		if (fpuDisabled.IsLinked())
+		if (fpuDisabled.IsLinked() || fpuIsland != nullptr)
 		{
 			Bind(&fpuDisabled);
 			// raises the exception, as SR.FD is set
@@ -3706,6 +4176,11 @@ private:
 	Label pcCheckFailed;	// CheckBlock's, out of line (genBlockChecksFailed)
 	Label fpuDisabled;
 	Label timesliceOver;	// compileBlock's, the same
+	// Deadcast: branches to them, as they are out of a tbnz's reach (genRareBranch): in the code buffer's islands, else after the exit
+	u32 *fpuIsland = nullptr, *timesliceIsland = nullptr;
+	Label fpuDisabledNear, timesliceNear;
+	Label dynamicExitSlow, interruptPending;	// Deadcast: genExit's, out of line
+	u32 hotSize = 0;		// Deadcast: the block's code but for what rarely runs (goToColdCode)
 	Label cyclesRemaining;
 	// Deadcast: while the main loop is generated, its thunks, generated at its end (GenMainloop)
 	struct PendingThunk
@@ -3720,8 +4195,6 @@ private:
 	const int write_memory_rewrite_size = 5; // ubfx, add, str
 	// Deadcast: the compact accesses (compactMemAccess): ubfx, add, load; ubfx, add, store, nop
 	static constexpr int compact_read_size = 3;
-	// Deadcast: a dynamic exit's instructions under the MMU, whether it looks the next block up (CPU running) or not
-	static constexpr int MmuDynamicExitSize = 16;
 	static constexpr int compact_write_size = 4;
 	Sh4Context& sh4ctx;
 	Sh4CodeBuffer& codeBuffer;
@@ -3776,7 +4249,7 @@ public:
 
 	void compile(RuntimeBlockInfo* block, bool smc_checks, bool optimise) override
 	{
-		verify(codeBuffer->getFreeSpace() >= 16 * 1024);
+		codeBuffer->prepare((u32)block->oplist.size());
 
 		compiler = new Arm64Assembler(*sh4ctx, *codeBuffer);
 
@@ -3829,13 +4302,31 @@ public:
 		context.pc = (uintptr_t)::handleException;
 	}
 
-	// Deadcast: ldr/str [x27, wN, uxtw], an access through the window (genMmuAccess)
+	// Deadcast: an access through the window (genMmuAccess): ldr/str [x27, wN, uxtw], or an FP pair's ldp/stp s, s, [x3]
+	static bool isWindowPair(u32 op) {
+		return (op & 0xFFBF83E0) == 0x2D000060;
+	}
 	static bool isWindowAccess(u32 op) {
-		return (op & 0x3B200C00) == 0x38200800 && ((op >> 13) & 7) == 2 && ((op >> 5) & 31) == 27;
+		return ((op & 0x3B200C00) == 0x38200800 && ((op >> 13) & 7) == 2 && ((op >> 5) & 31) == 27) || isWindowPair(op);
 	}
 
 	bool inCodeBuffer(const u32 *code_ptr) const {
 		return (u8 *)code_ptr >= (u8 *)codeBuffer->getBase() && (u8 *)code_ptr < (u8 *)codeBuffer->getBase() + codeBuffer->getSize();
+	}
+
+	// Deadcast: a store that faulted on a store queue's address, or a load on a timer's count: remembered, and the block
+	// thrown away to be compiled again with it inline. Always, not only the first time: another block with the same SH4
+	// code may have been compiled before that was known. With it inline, neither faults.
+	static void learnSite(bool write, u32 armOp, u32 address, u32 site, RuntimeBlockInfo *block)
+	{
+		if (write && (isWindowPair(armOp) || (armOp >> 30) >= 2) && (address >> 26) == 0x38)
+			sqStoreSites.insert(site);
+		else if ((armOp & 0xFFE00C00) == 0xB8600800 && (!mmu_enabled() || address >= 0xE0000000) && tmuChannel(address) >= 0)
+			tmuReadSites.emplace(site, address);
+		else
+			return;
+		if (block != nullptr)
+			bm_DiscardBlock(block);
 	}
 
 	// Deadcast: without the MMU, an access through the window to what it does not map, or a store there to protected
@@ -3864,10 +4355,7 @@ public:
 		virtmem::flush_cache(CC_RW2RX(code_ptr), CC_RW2RX(code_ptr + 1), code_ptr, code_ptr + 1);
 		context.pc = (uintptr_t)CC_RW2RX(stub);
 		const u32 guest = (u32)((u8 *)faultAddress - addrspace::window);
-		if (((armv8_op >> 22) & 3) == 0 && (guest >> 26) == 0x38 && sqStoreSites.insert(site).second && live)
-			bm_DiscardBlock(block.get());
-		if ((armv8_op & 0xFFE00C00) == 0xB8600800 && tmuChannel(guest) >= 0 && tmuReadSites.emplace(site, guest).second && live)
-			bm_DiscardBlock(block.get());
+		learnSite(((armv8_op >> 22) & 3) == 0, armv8_op, guest, site, live ? block.get() : nullptr);
 	}
 
 	bool storeToStub(host_context_t &context, void *faultAddress) override
@@ -3981,12 +4469,7 @@ public:
 				virtmem::flush_cache(CC_RW2RX(code_ptr), CC_RW2RX(code_ptr + 1), code_ptr, code_ptr + 1);
 				// Deadcast: as without the MMU, a store to the store queues (P4, untranslated) and a read of a timer's
 				// count by its P4 address are learnt, the block compiled again with them inline
-				const u32 size = 1u << (armv8_op >> 30);
-				if (write && size >= 4 && (vaddr >> 26) == 0x38 && sqStoreSites.insert(site).second && live)
-					bm_DiscardBlock(block.get());
-				if ((armv8_op & 0xFFE00C00) == 0xB8600800 && vaddr >= 0xE0000000 && tmuChannel(vaddr) >= 0
-						&& tmuReadSites.emplace(site, vaddr).second && live)
-					bm_DiscardBlock(block.get());
+				learnSite(write, armv8_op, vaddr, site, live ? block.get() : nullptr);
 			}
 			context.pc = (uintptr_t)CC_RW2RX(stub);
 			jitWriteProtect(*codeBuffer, true);
@@ -4041,19 +4524,26 @@ static Arm64Dynarec instance;
 u32 DynaRBI::Relink()
 {
 #ifndef NO_BLOCK_LINKING
-	//printf("DynaRBI::Relink %08x\n", this->addr);
-	jitWriteProtect(codeBuffer, false);
-	Arm64Assembler *compiler = new Arm64Assembler(sh4ctx, codeBuffer, (u8 *)this->code + this->relink_offset);
-
-	u32 code_size = compiler->RelinkBlock(this);
-	compiler->Finalize(true);
-	delete compiler;
-	jitWriteProtect(codeBuffer, true);
-
-	return code_size;
-#else
-	return 0;
+	u32 *exit = (u32 *)((u8 *)code + relink_offset);
+	if (knownExits(this) != 0)
+	{
+		jitWriteProtect(codeBuffer, false);
+		writeExits(this, sh4ctx);
+		flushCode(exit, exit + knownExits(this));
+		u32 *away = (u32 *)((u8 *)code + exitAway);
+		flushCode(away, away + knownExits(this) * exitAwaySize);
+		jitWriteProtect(codeBuffer, true);
+	}
+	else if (!sh4ctx.CpuRunning)
+	{
+		// Deadcast: the CPU stopping, the cache emptied (bm_ResetCache): out through the main loop
+		jitWriteProtect(codeBuffer, false);
+		*exit = branchTo(exit, arm64_no_update);
+		flushCode(exit, exit + 1);
+		jitWriteProtect(codeBuffer, true);
+	}
 #endif
+	return 0;
 }
 
 void Arm64RegAlloc::Preload(u32 reg, eReg nreg)

@@ -557,7 +557,10 @@ void SSAOptimizer::ConstPropPass()
 			u32 r2 = op.rs2.imm_value();
 			if (r2 != 0)	// r2 == 0 is nop, handled in SimplifyExpressionPass()
 			{
-				if ((r2 & 0x1F) == 0)
+				// Deadcast: left by 32, 64...: by 0
+				if ((r2 & 0x8000001F) == 0)
+					ReplaceByMov32(op);
+				else if ((r2 & 0x1F) == 0)
 				{
 					if (op.op == shop_shld) {
 						// rd = 0
@@ -684,7 +687,9 @@ void SSAOptimizer::DeadCodeRemovalPass()
 			}
 			dead_code = dead_code && unused_rd;
 		}
-		if (dead_code && op.op != shop_readm)	// memory read on registers can have side effects
+		// memory read on registers can have side effects
+		// Deadcast: and div1 sets Q too
+		if (dead_code && op.op != shop_readm && op.op != shop_div1)
 		{
 			//printf("%08x DEAD %s\n", block->vaddr + op.guest_offs, op.dissasm().c_str());
 			block->oplist.erase(block->oplist.begin() + opnum);
@@ -755,7 +760,19 @@ void SSAOptimizer::SimplifyExpressionPass()
 					&& (op.op == shop_mul_i32 || op.op == shop_mul_s16 || op.op == shop_mul_u16))
 			{
 				//printf("%08x IDEN %s\n", block->vaddr + op.guest_offs, op.dissasm().c_str());
-				ReplaceByMov32(op);
+				// Deadcast: of a word, its 16 bits extended
+				if (op.op == shop_mul_u16)
+				{
+					op.op = shop_and;
+					op.rs2 = shil_param(0xffff);
+				}
+				else if (op.op == shop_mul_s16)
+				{
+					op.op = shop_ext_s16;
+					op.rs2 = shil_param();
+				}
+				else
+					ReplaceByMov32(op);
 
 				continue;
 			}

@@ -37,15 +37,18 @@ static vk::Viewport viewportFor(u32 width, u32 height)
 
 TileClipping BaseDrawer::SetTileClip(vk::CommandBuffer cmdBuffer, u32 val, vk::Rect2D& clipRect)
 {
-	Rect rect;
-	TileClipping clipmode = matrices.getTileClip(val, rect);
-	if (clipmode != TileClipping::Off)
+	if (!tileClip.known || tileClip.val != val)
 	{
-		clipRect.offset.x = rect.origin.x;
-		clipRect.offset.y = rect.origin.y;
-		clipRect.extent.width = rect.size.x;
-		clipRect.extent.height = rect.size.y;
+		Rect rect;
+		tileClip.mode = matrices.getTileClip(val, rect);
+		if (tileClip.mode != TileClipping::Off)
+			tileClip.rect = vk::Rect2D{ { rect.origin.x, rect.origin.y }, { (u32)rect.size.x, (u32)rect.size.y } };
+		tileClip.val = val;
+		tileClip.known = true;
 	}
+	const TileClipping clipmode = tileClip.mode;
+	if (clipmode != TileClipping::Off)
+		clipRect = tileClip.rect;
 	if (clipmode == TileClipping::Outside)
 		SetScissor(cmdBuffer, clipRect);
 	else
@@ -57,6 +60,7 @@ TileClipping BaseDrawer::SetTileClip(vk::CommandBuffer cmdBuffer, u32 val, vk::R
 void BaseDrawer::SetBaseScissor(const vk::Extent2D& viewport) {
 	Rect scissor = matrices.getBaseScissor();
 	baseScissor = vk::Rect2D{ {scissor.origin.x, scissor.origin.y}, {(u32)scissor.size.x, (u32)scissor.size.y} };
+	tileClip.known = false;
 }
 
 void BaseDrawer::scaleAndWriteFramebuffer(vk::CommandBuffer commandBuffer, FramebufferAttachment *finalFB)
@@ -210,7 +214,7 @@ void Drawer::DrawPoly(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 		descriptorSets.bindPerPolyDescriptorSets(cmdBuffer, poly, index, curMainBuffer, offset, offsets.lightsOffset,
 				listType == ListType_Punch_Through);
 	}
-	hintIndexRange(cmdBuffer, first, count);
+	hintIndexRange(cmdBuffer, poly, first, count);
 	cmdBuffer.drawIndexed(count, 1, first, 0, 0);
 	perfDrawCalls++;
 }
@@ -268,7 +272,7 @@ void Drawer::DrawList(const vk::CommandBuffer& cmdBuffer, u32 listType, bool sor
 	}
 }
 
-// Deadcast: the solid pixels' depth of the translucent strips marked by markSolidTranslucent, before the list
+// Deadcast: the solid pixels' depth of the translucent strips marked by markSolid (ta_util.cpp), before the list
 void Drawer::DrawSolidDepth(const vk::CommandBuffer& cmdBuffer, const std::vector<PolyParam>& polys, u32 first, u32 last)
 {
 	static const float scopeColor[4] = { 0.50f, 0.50f, 0.25f, 1.0f };

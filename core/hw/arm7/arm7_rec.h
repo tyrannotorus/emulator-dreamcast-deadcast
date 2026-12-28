@@ -1,3 +1,4 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-10-31: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
 /*
 	Copyright 2020 flyinghead
 
@@ -31,7 +32,12 @@ struct ArmOp
 	enum OpType {
 		AND, EOR, SUB, RSB, ADD, ADC, SBC, RSC,
 		TST, TEQ, CMP, CMN, ORR, MOV, BIC, MVN,
-		LDR, STR, B, BL, MSR, MRS, FALLBACK
+		LDR, STR, B, BL, MSR, MRS,
+		// Deadcast: arg: rm, rs, rn (MLA)
+		MUL, MLA,
+		// Deadcast: of several registers. arg: the opcode and its address
+		LDM, STM,
+		FALLBACK
 	};
 	enum Condition {
 		EQ,	NE, CS, CC, MI, PL, VS, VC, HI, LS, GE, LT, GT, LE, AL, UC
@@ -110,6 +116,11 @@ struct ArmOp
 				|| (op_type >= ORR && op_type <= MVN);
 	}
 
+	// may read or write any register, in arm_Reg
+	bool usesAllRegs() const {
+		return op_type >= LDM;
+	}
+
 	bool isCompOp() const
 	{
 		return op_type >= TST &&  op_type <= CMN;
@@ -159,7 +170,7 @@ struct ArmOp
 		static const std::string labels[] = {
 			"and", "eor", "sub", "rsb", "add", "adc", "sbc", "rsc",
 			"tst", "teq", "cmp", "cmn", "orr", "mov", "bic", "mvn",
-			"ldr", "str", "b", "bl", "msr", "mrs", "(fallback)",
+			"ldr", "str", "b", "bl", "msr", "mrs", "mul", "mla", "ldm", "stm", "(fallback)",
 		};
 		std::string s = labels[(int)op_type];
 		if (op_type <= MVN)
@@ -308,7 +319,7 @@ class ArmRegAlloc
 	{
 		for (auto it = block_ops.begin() + opidx; it != block_ops.end(); it++)
 		{
-			if (it->op_type == ArmOp::FALLBACK)
+			if (it->usesAllRegs())
 				// assume the value is being used
 				return true;
 			if (it->rd.isReg() && it->rd.getReg().armreg == reg.armreg)
@@ -337,7 +348,7 @@ class ArmRegAlloc
 		};
 		for (auto it = block_ops.begin() + opidx; it != block_ops.end(); it++, opidx++)
 		{
-			if (it->op_type == ArmOp::FALLBACK)
+			if (it->usesAllRegs())
 				return -1;
 			for (const auto& arg : it->arg)
 			{
@@ -380,7 +391,7 @@ public:
 	void load(u32 opidx)
 	{
 		const ArmOp& op = block_ops[opidx];
-		if (op.op_type == ArmOp::FALLBACK)
+		if (op.usesAllRegs())
 			flushAllRegs();
 		else
 		{
@@ -400,7 +411,7 @@ public:
 	void store(u32 opidx)
 	{
 		const ArmOp& op = block_ops[opidx];
-		if (op.op_type == ArmOp::FALLBACK)
+		if (op.usesAllRegs())
 			return;
 		if (op.condition != ArmOp::AL)
 		{
@@ -425,6 +436,9 @@ protected:
 
 namespace recompiler {
 
+// Deadcast: whether the backend has MUL, MLA, LDM and STM, else the interpreter runs them
+constexpr bool WholeSet = HOST_CPU == CPU_ARM64;
+
 void init();
 void term();
 void flush();
@@ -433,6 +447,7 @@ void *getMemOp(bool load, bool byte);
 template<u32 Pd> void DYNACALL MSR_do(u32 v, u32 mask);
 void DYNACALL interpret(u32 opcode);
 
+extern void (*EntryPoints[ARAM_SIZE_MAX / 4])();
 extern u8* icPtr;
 extern u8* ICache;
 const u32 ICacheSize = 4_MB;
@@ -464,7 +479,7 @@ void arm7backend_compile(const std::vector<ArmOp>& block_ops, u32 cycles);
 void arm7backend_flush();
 
 extern void (*arm_compilecode)();
-using arm_mainloop_t = void (*)(reg_pair *arm_regs, void (*entrypoints[])());
+using arm_mainloop_t = void (*)(reg_pair *arm_regs, void (*entrypoints[])(), u8 *ram);
 extern arm_mainloop_t arm_mainloop;
 
 } // namespace aica::arm

@@ -100,6 +100,11 @@ public:
 		return p_current_mipmap + pixels_per_line * y + x;
 	}
 
+	// from a line to the next, in pixels
+	u32 pitch() const {
+		return pixels_per_line;
+	}
+
 	void prel(u32 x, Pixel value)
 	{
 		p_current_pixel[x] = value;
@@ -142,42 +147,6 @@ struct BGRAPacker {
 	}
 };
 
-template<typename Pixel>
-struct UnpackerNop {
-	using unpacked_type = Pixel;
-	static Pixel unpack(Pixel word) {
-		return word;
-	}
-};
-
-// ARGB1555 to RGBA5551
-struct Unpacker1555 {
-	using unpacked_type = u16;
-	static u16 unpack(u16 word) {
-		return ((word >> 15) & 1) | (((word >> 10) & 0x1F) << 11)  | (((word >> 5) & 0x1F) << 6)  | (((word >> 0) & 0x1F) << 1);
-	}
-};
-
-// ARGB4444 to RGBA4444
-struct Unpacker4444 {
-	using unpacked_type = u16;
-	static u16 unpack(u16 word) {
-		return (((word >> 0) & 0xF) << 4) | (((word >> 4) & 0xF) << 8) | (((word >> 8) & 0xF) << 12) | (((word >> 12) & 0xF) << 0);
-	}
-};
-
-template <typename Packer>
-struct Unpacker1555_32 {
-	using unpacked_type = u32;
-	static u32 unpack(u16 word) {
-		return Packer::pack(
-				(((word >> 10) & 0x1F) << 3) | ((word >> 12) & 7),
-				(((word >> 5) & 0x1F) << 3) | ((word >> 7) & 7),
-				(((word >> 0) & 0x1F) << 3) | ((word >> 2) & 7),
-				(word & 0x8000) ? 0xFF : 0);
-	}
-};
-
 template <typename Packer>
 struct Unpacker565_32 {
 	using unpacked_type = u32;
@@ -187,18 +156,6 @@ struct Unpacker565_32 {
 				(((word >> 5) & 0x3F) << 2) | ((word >> 9) & 3),
 				(((word >> 0) & 0x1F) << 3) | ((word >> 2) & 7),
 				0xFF);
-	}
-};
-
-template <typename Packer>
-struct Unpacker4444_32 {
-	using unpacked_type = u32;
-	static u32 unpack(u16 word) {
-		return Packer::pack(
-				(((word >> 8) & 0xF) << 4) | ((word >> 8) & 0xF),
-				(((word >> 4) & 0xF) << 4) | ((word >> 4) & 0xF),
-				(((word >> 0) & 0xF) << 4) | ((word >> 0) & 0xF),
-				(((word >> 12) & 0xF) << 4) | ((word >> 12) & 0xF));
 	}
 };
 
@@ -238,22 +195,4 @@ struct PvrTexInfo
 	TexConvFP8 TW8;
 };
 
-namespace opengl
-{
-	extern const TexConvFP32 tex1555_TW32;
-	extern const TexConvFP32 tex1555_VQ32;
-	extern const TexConvFP32 tex1555_PL32;
-	extern const TexConvFP32 tex565_TW32;
-	extern const TexConvFP32 tex565_VQ32;
-	extern const TexConvFP32 tex565_PL32;
-	extern const TexConvFP32 tex4444_TW32;
-	extern const TexConvFP32 tex4444_VQ32;
-	extern const TexConvFP32 tex4444_PL32;
-
-	extern const PvrTexInfo pvrTexInfo[8];
-}
-namespace directx
-{
-	extern const PvrTexInfo pvrTexInfo[8];
-}
-extern const PvrTexInfo *pvrTexInfo;
+extern const PvrTexInfo pvrTexInfo[8];

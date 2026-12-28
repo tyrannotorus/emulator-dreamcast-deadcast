@@ -459,13 +459,23 @@ static void free_pages(void *p)
 
 #if FEAT_SHREC != DYNAREC_NONE
 
+// Deadcast: the block table's end, or the page it shares with the context
+static u8 *fpcbLastPage() {
+	return (u8 *)((uintptr_t)&p_sh4rcb->fpcb[FPCB_SIZE] & ~(uintptr_t)PAGE_MASK);
+}
+
 // Resets the FPCB table (by either clearing it to the default val
 // or by flushing it and making it fault on access again.
 void bm_reset()
 {
 	// If we allocated it via vmem:
 	if (ram_base)
-		virtmem::reset_mem(p_sh4rcb->fpcb, sizeof(p_sh4rcb->fpcb));
+	{
+		// Deadcast: but for its last page, the context's, filled
+		u8 *start = (u8 *)((uintptr_t)p_sh4rcb->fpcb & ~(uintptr_t)PAGE_MASK);
+		virtmem::reset_mem(start, (unsigned)(fpcbLastPage() - start));
+		bm_vmem_pagefill((void **)fpcbLastPage(), (u32)((u8 *)&p_sh4rcb->fpcb[FPCB_SIZE] - fpcbLastPage()));
+	}
 	else
 		// We allocated it via a regular malloc/new/whatever on the heap
 		bm_vmem_pagefill((void**)p_sh4rcb->fpcb, sizeof(p_sh4rcb->fpcb));
@@ -481,7 +491,7 @@ bool bm_lockedWrite(u8* address)
 
 	uintptr_t ptrint = (uintptr_t)address;
 	uintptr_t start  = (uintptr_t)p_sh4rcb->fpcb;
-	uintptr_t end    = start + sizeof(p_sh4rcb->fpcb);
+	uintptr_t end    = (uintptr_t)fpcbLastPage();
 
 	if (ptrint >= start && ptrint < end)
 	{

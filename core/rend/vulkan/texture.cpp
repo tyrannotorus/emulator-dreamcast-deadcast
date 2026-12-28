@@ -664,22 +664,34 @@ void FramebufferAttachment::Init(u32 width, u32 height, vk::Format format, const
 
 void TextureCache::Cleanup()
 {
+	// Deadcast: the whole cache is read only when a texture in it can be old enough: one overwritten since the last
+	// time (its dirty is that frame's number or later) isn't for 120 frames. The count starts again with the game
+	const u32 now = FrameCount;
+	if (now >= cleanupFrame && now < nextCleanup)
+		return;
+	cleanupFrame = now;
+
 	std::vector<u64> list;
 
-	u32 TargetFrame = std::max((u32)120, FrameCount) - 120;
+	u32 TargetFrame = std::max((u32)120, now) - 120;
+	u32 oldest = now;
 
 	for (const auto& [id, texture] : cache)
 	{
-		if (texture.dirty && texture.dirty < TargetFrame)
+		const u32 dirty = texture.dirty;
+		if (dirty && dirty < TargetFrame)
 			list.push_back(id);
+		else if (dirty)
+			oldest = std::min(oldest, dirty);
 
 		if (list.size() > 5)
 			break;
 	}
+	nextCleanup = list.empty() ? oldest + 121 : 0;
 
 	for (u64 id : list)
 	{
 		if (clearTexture(&cache[id]))
-			cache.erase(id);
+			erase(id);
 	}
 }

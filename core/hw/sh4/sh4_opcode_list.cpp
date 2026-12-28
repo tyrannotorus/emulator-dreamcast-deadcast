@@ -1,3 +1,4 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-12-27: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
 #include "types.h"
 #include "interpr/sh4_opcodes.h"
 #include "sh4_opcode_list.h"
@@ -95,7 +96,7 @@ static sh4_opcodelistentry opcodes[]=
 	{dec_i0000_0000_0000_1001   ,i0000_nnnn_1011_0011   ,Mask_n         ,0x00B3 ,Normal         ,"ocbwb @<REG_N>"                       ,1,3,LS,11}, //ocbwb @<REG_N>
 	{0                          ,i0000_nnnn_1000_0011   ,Mask_n         ,0x0083 ,Normal         ,"pref @<REG_N>"                        ,1,1,LS,2    ,dec_Fill(DM_UnaryOp,PRM_RN,PRM_ONE,shop_pref,1)},  //pref @<REG_N>
 	{0                          ,i0000_nnnn_mmmm_0111   ,Mask_n_m       ,0x0007 ,Normal         ,"mul.l <REG_M>,<REG_N>"                ,2,4,CO,34   ,dec_mul(-32)}, //mul.l <REG_M>,<REG_N>
-	{0                          ,i0000_0000_0010_1000   ,Mask_none      ,0x0028 ,Normal         ,"clrmac"                               ,1,3,CO,28}, //clrmac
+	{dec_i0000_0000_0010_1000   ,i0000_0000_0010_1000   ,Mask_none      ,0x0028 ,Normal         ,"clrmac"                               ,1,3,CO,28}, //clrmac
 	{0                          ,i0000_0000_0100_1000   ,Mask_none      ,0x0048 ,Normal         ,"clrs"                                 ,1,1,CO,1    ,dec_Fill(DM_BinaryOp, PRM_SR_STATUS, PRM_TWO_INV, shop_and, 1) }, //clrs
 	{0                          ,i0000_0000_0000_1000   ,Mask_none      ,0x0008 ,Normal         ,"clrt"                                 ,1,1,MT,1    ,dec_Fill(DM_UnaryOp,PRM_SR_T,PRM_ZERO,shop_mov32)},    //clrt
 	{0                          ,i0000_0000_0011_1000   ,Mask_none      ,0x0038 ,Normal         ,"ldtlb"                                ,1,1,CO,2}   ,//ldtlb
@@ -132,11 +133,11 @@ static sh4_opcodelistentry opcodes[]=
 	{0                          ,i0011_nnnn_mmmm_0111   ,Mask_n_m       ,0x3007 ,Normal         ,"cmp/gt <REG_M>,<REG_N>"               ,1,1,MT,1    ,dec_cmp(shop_setgt,PRM_RN,PRM_RM)},    //cmp/gt <REG_M>,<REG_N>
 	{0                          ,i0011_nnnn_mmmm_1000   ,Mask_n_m       ,0x3008 ,Normal         ,"sub <REG_M>,<REG_N>"                  ,1,1,EX,1    ,dec_Bin_rNrM(shop_sub)},   // sub <REG_M>,<REG_N>
 	{0                          ,i0011_nnnn_mmmm_1010   ,Mask_n_m       ,0x300A ,Normal         ,"subc <REG_M>,<REG_N>"                 ,1,1,EX,1,   dec_Fill(DM_ADC,PRM_RN,PRM_RM,shop_sbc,-1)},    //subc <REG_M>,<REG_N>
-	{0                          ,i0011_nnnn_mmmm_1011   ,Mask_n_m       ,0x300B ,Normal         ,"subv <REG_M>,<REG_N>"                 ,1,1,EX,1},  //subv <REG_M>,<REG_N>
+	{dec_i0011_nnnn_mmmm_1011   ,i0011_nnnn_mmmm_1011   ,Mask_n_m       ,0x300B ,Normal         ,"subv <REG_M>,<REG_N>"                 ,1,1,EX,1},  //subv <REG_M>,<REG_N>
 	{0                          ,i0011_nnnn_mmmm_1100   ,Mask_n_m       ,0x300C ,Normal         ,"add <REG_M>,<REG_N>"                  ,1,1,EX,1    ,dec_Bin_rNrM(shop_add)},   //add <REG_M>,<REG_N>
 	{0                          ,i0011_nnnn_mmmm_1101   ,Mask_n_m       ,0x300D ,Normal         ,"dmuls.l <REG_M>,<REG_N>"              ,2,4,CO,34   ,dec_mul(-64)}, //dmuls.l <REG_M>,<REG_N>
 	{0                          ,i0011_nnnn_mmmm_1110   ,Mask_n_m       ,0x300E ,Normal         ,"addc <REG_M>,<REG_N>"                 ,1,1,EX,1,   dec_Fill(DM_ADC,PRM_RN,PRM_RM,shop_adc,-1)},    //addc <REG_M>,<REG_N>
-	{0                          ,i0011_nnnn_mmmm_1111   ,Mask_n_m       ,0x300F ,Normal         ,"addv <REG_M>,<REG_N>"                 ,1,1,EX,1},  // addv <REG_M>,<REG_N>
+	{dec_i0011_nnnn_mmmm_1111   ,i0011_nnnn_mmmm_1111   ,Mask_n_m       ,0x300F ,Normal         ,"addv <REG_M>,<REG_N>"                 ,1,1,EX,1},  // addv <REG_M>,<REG_N>
 
 	//Normal readm/writem
 	{0                          ,i0000_nnnn_mmmm_0100   ,Mask_n_m       ,0x0004 ,Normal         ,"mov.b <REG_M>,@(R0,<REG_N>)"          ,1,1,LS,2    ,dec_MWt(PRM_RN_R0,PRM_RM,1)},  //mov.b <REG_M>,@(R0,<REG_N>)
@@ -300,10 +301,10 @@ static sh4_opcodelistentry opcodes[]=
 	{0                          ,i1100_1010_iiii_iiii   ,Mask_imm8      ,0xCA00 ,Normal         ,"xor #<imm8>,R0"                       ,1,1,EX,1    ,dec_Bin_r0u8(shop_xor)},   // xor #<imm>,R0
 	{0                          ,i1100_1011_iiii_iiii   ,Mask_imm8      ,0xCB00 ,Normal         ,"or #<imm8>,R0"                        ,1,1,EX,1    ,dec_Bin_r0u8(shop_or)},    // or #<imm>,R0
 
-	{0                          ,i1100_1100_iiii_iiii   ,Mask_imm8      ,0xCC00 ,Normal         ,"tst.b #<imm8>,@(R0,GBR)"              ,3,3,CO,5},  // tst.b #<imm>,@(R0,GBR)
-	{0                          ,i1100_1101_iiii_iiii   ,Mask_imm8      ,0xCD00 ,Normal         ,"and.b #<imm8>,@(R0,GBR)"              ,4,4,CO,6},  // and.b #<imm>,@(R0,GBR)
-	{0                          ,i1100_1110_iiii_iiii   ,Mask_imm8      ,0xCE00 ,Normal         ,"xor.b #<imm8>,@(R0,GBR)"              ,4,4,CO,6},  // xor.b #<imm>,@(R0,GBR)
-	{0                          ,i1100_1111_iiii_iiii   ,Mask_imm8      ,0xCF00 ,Normal         ,"or.b #<imm8>,@(R0,GBR)"               ,4,4,CO,6},  // or.b #<imm>,@(R0,GBR)
+	{dec_i1100_1100_iiii_iiii   ,i1100_1100_iiii_iiii   ,Mask_imm8      ,0xCC00 ,Normal         ,"tst.b #<imm8>,@(R0,GBR)"              ,3,3,CO,5},  // tst.b #<imm>,@(R0,GBR)
+	{dec_i1100_1101_iiii_iiii   ,i1100_1101_iiii_iiii   ,Mask_imm8      ,0xCD00 ,Normal         ,"and.b #<imm8>,@(R0,GBR)"              ,4,4,CO,6},  // and.b #<imm>,@(R0,GBR)
+	{dec_i1100_1110_iiii_iiii   ,i1100_1110_iiii_iiii   ,Mask_imm8      ,0xCE00 ,Normal         ,"xor.b #<imm8>,@(R0,GBR)"              ,4,4,CO,6},  // xor.b #<imm>,@(R0,GBR)
+	{dec_i1100_1111_iiii_iiii   ,i1100_1111_iiii_iiii   ,Mask_imm8      ,0xCF00 ,Normal         ,"or.b #<imm8>,@(R0,GBR)"               ,4,4,CO,6},  // or.b #<imm>,@(R0,GBR)
 
 	//and here are the new ones :D
 	{0                          ,i1111_nnnn_mmmm_0000   ,Mask_n_m       ,0xF000,UsesFPU         ,"fadd <FREG_M_SD_F>,<FREG_N>"          ,1,4,FE,36   ,dec_Bin_frNfrM(shop_fadd)},    //fadd <FREG_M>,<FREG_N>
