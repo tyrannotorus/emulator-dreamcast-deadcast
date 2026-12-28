@@ -456,6 +456,10 @@ void* DYNACALL rdv_LinkBlock(u8* code,u32 dpc)
 	}
 
 	DynarecCodeEntryPtr rv = findOrCompile();  // Returns rx ptr
+	// Deadcast: the code cache may have been emptied to compile it: this block is gone then, with other code where its
+	// own was. Linking it wrote its exit over that
+	if (!stale_block && bm_GetBlock(code) != rbi)
+		stale_block = true;
 
 	if (mmu_enabled())
 	{
