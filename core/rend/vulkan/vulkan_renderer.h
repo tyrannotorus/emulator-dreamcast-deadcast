@@ -39,6 +39,7 @@ public:
 	void Process(TA_context* ctx) override;
 	bool parsesOffThread() override;
 	void Parse(TA_context* ctx) override;
+	void placeCorners(rend_context& rend);
 	void ReInitOSD();
 	void RenderFramebuffer(const FramebufferInfo& info) override;
 
