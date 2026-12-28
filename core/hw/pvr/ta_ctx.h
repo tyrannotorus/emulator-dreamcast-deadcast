@@ -595,6 +595,9 @@ void fix_texture_bleeding(const std::vector<PolyParam>& polys, int first, int en
 void fix_texture_bleeding(const PolyParam& poly, u32 first, u32 count, rend_context& ctx);
 void makeIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx);
 int makePrimRestartIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx);
+// Deadcast: the corners at the 1/16 pixels the GPU would round them to, with their depth there (ta_corners.cpp).
+// viewport: from the vertices to the pixels of a picture of this size
+void placeCorners(rend_context& ctx, const glm::mat4& viewport, int width, int height);
 void buildTranslucent(rend_context& ctx, RenderPass& pass, const RenderPass& previousPass, const std::vector<PolyParam>& polys,
 		Storage<TranslucentStrip>& strips, bool primRestart);
 

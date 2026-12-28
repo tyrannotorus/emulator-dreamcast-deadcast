@@ -78,6 +78,7 @@ BaseTextureCacheData *BaseVulkanRenderer::GetTexture(TSP tsp, TCW tcw, int area)
 		if (!tf->Update())
 		{
 			tf->SetCommandBuffer(nullptr);
+			textureCache.cleanupDue();
 			return nullptr;
 		}
 	}
@@ -120,6 +121,8 @@ void BaseVulkanRenderer::Process(TA_context* ctx)
 		ta_fetch_textures(ctx);
 	else
 		ta_parse(ctx, true);
+	if (!ctx->parsed || ctx->rend.isRTT)
+		placeCorners(ctx->rend);
 
 	// TODO can't update fog or palette twice in multi render
 	CheckFogTexture();
@@ -137,6 +140,20 @@ bool BaseVulkanRenderer::parsesOffThread()
 void BaseVulkanRenderer::Parse(TA_context* ctx)
 {
 	ta_parse(ctx, true, false);
+	// (the size of a texture rendered to is only known in Process)
+	if (!ctx->rend.isRTT)
+		placeCorners(ctx->rend);
+}
+
+// Deadcast: for the Brick's GPU, whose rounding of the corners shows (ta_corners.cpp). The H700's is finer, and its
+// depth comes from the vertex shaders. Naomi 2's corners are only known on the GPU
+void BaseVulkanRenderer::placeCorners(rend_context& rend)
+{
+	if (GetContext()->VertexDepth() || settings.platform.isNaomi2())
+		return;
+	int width, height;
+	getScaledFramebufferSize(rend, width, height);
+	::placeCorners(rend, TransformMatrix(rend, width, height).GetViewportMatrix(), width, height);
 }
 
 void BaseVulkanRenderer::ReInitOSD()
