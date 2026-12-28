@@ -278,11 +278,27 @@ void profilerDump()
 			fprintf(f, "sh4 %x %x %s\n", block->vaddr, block->vaddr + offset, text);
 		}
 	}
+	// "stubs <address> <host bytes hex>": the main loop and what blocks share, before the first block's code
+	if (!all.empty())
+	{
+		size_t size = 64_KB;
+		for (const RuntimeBlockInfoPtr& block : all)
+			size = std::min(size, (size_t)((uintptr_t)CC_RW2RX(block->code) - codeStart));
+		fprintf(f, "stubs %zx ", (size_t)codeStart);
+		for (size_t i = 0; i < size; i++)
+			fprintf(f, "%02x", ((const u8 *)codeStart)[i]);
+		fprintf(f, "\n");
+	}
 	for (const auto& [n, block] : hottest)
 	{
 		fprintf(f, "block %x %x %zx ", block->vaddr, block->addr, (size_t)CC_RW2RX(block->code));
 		for (u32 i = 0; i < block->host_code_size; i++)
 			fprintf(f, "%02x", ((const u8 *)block->code)[i]);
+		fprintf(f, "\n");
+		// "cold <vaddr> <addr> <code> <host bytes hex>": its code that rarely runs, elsewhere
+		fprintf(f, "cold %x %x %zx ", block->vaddr, block->addr, (size_t)CC_RW2RX(block->code) + block->coldOffset);
+		for (u32 i = 0; i < block->coldSize; i++)
+			fprintf(f, "%02x", ((const u8 *)block->code)[block->coldOffset + i]);
 		fprintf(f, "\n");
 		for (u32 offset = 0; offset < block->sh4_code_size; offset += 2)
 		{

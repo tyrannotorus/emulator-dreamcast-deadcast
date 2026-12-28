@@ -1,3 +1,4 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-12-27: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
 #include "arm7.h"
 #include "arm_mem.h"
 #include "arm7_rec.h"
@@ -115,6 +116,14 @@ void term()
 {
 #if FEAT_AREC != DYNAREC_NONE
 	recompiler::term();
+#endif
+}
+
+void flushCode()
+{
+#if FEAT_AREC != DYNAREC_NONE
+	if (recompiler::ICache != nullptr)
+		recompiler::flush();
 #endif
 }
 

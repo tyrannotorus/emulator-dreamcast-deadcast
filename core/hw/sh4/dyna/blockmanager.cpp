@@ -90,6 +90,15 @@ bool codeBytes(u32 offset, u32 size)
 			return true;
 	return false;
 }
+
+// the same bytes, no longer any block's
+void clearCodeBytes(u32 offset, u32 size)
+{
+	const std::unique_ptr<u64[]>& bits = codeBits[offset / PAGE_SIZE];
+	if (bits)
+		for (u32 i = offset % PAGE_SIZE; i < offset % PAGE_SIZE + size; i++)
+			bits[i / 64] &= ~(1ull << (i % 64));
+}
 }
 
 #define FPCA(x) ((DynarecCodeEntryPtr&)p_sh4rcb->fpcb[(x>>1)&FPCB_MASK])
@@ -231,7 +240,7 @@ RuntimeBlockInfoPtr bm_GetBlock(void* dynarec_code)
 	if (blkmap.empty())
 		return NULL;
 
-	void *dynarecrw = CC_RX2RW(dynarec_code);
+	void *dynarecrw = rdv_blockCode(CC_RX2RW(dynarec_code));
 	// Returns a block who's code addr is bigger than dynarec_code (or end)
 	auto iter = blkmap.upper_bound(dynarecrw);
 	if (iter == blkmap.begin())
@@ -253,7 +262,7 @@ static void bm_CleanupDeletedBlocks()
 // Takes RX pointer and returns a RW pointer
 RuntimeBlockInfoPtr bm_GetStaleBlock(void* dynarec_code)
 {
-	void *dynarecrw = CC_RX2RW(dynarec_code);
+	void *dynarecrw = rdv_blockCode(CC_RX2RW(dynarec_code));
 	if (del_blocks.empty())
 		return NULL;
 	// Start from the end to get the youngest one
@@ -546,6 +555,8 @@ void bm_ResetCache()
 #ifdef FAST_MMU
 	mmuDispatchCacheFlush();
 #endif
+	// Deadcast: with the CPU stopped, the main loop is there again already, maybe where a block was
+	const bool running = Sh4cntx.CpuRunning;
 	sh4Dynarec->reset();
 	addrspace::bm_reset();
 	// Deadcast: no block left, so no page locked (Discard)
@@ -558,7 +569,8 @@ void bm_ResetCache()
 		block->pNextBlock = NULL;
 		block->pBranchBlock = NULL;
 		// needed for the transition to full mmu. Could perhaps limit it to the current block.
-		block->Relink();
+		if (running)
+			block->Relink();
 		// Avoid circular references
 		block->Discard();
 		del_blocks.push_back(block);
@@ -796,6 +808,8 @@ void bm_CodeWrite(u32 offset, u32 size, u64 data)
 	for (RuntimeBlockInfo *block : stale)
 		bm_DiscardBlock(block);
 	bmStatCodeDropped += stale.size();
+	// Deadcast: of all the page's blocks, none is left with these bytes: the next writes there need not look for one
+	clearCodeBytes(offset, size);
 }
 
 void bm_RamWriteAccess(u32 addr)

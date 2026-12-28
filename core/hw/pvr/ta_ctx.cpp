@@ -17,7 +17,7 @@ extern u32 fskip;
 static int RenderCount;
 
 TA_context* ta_ctx;
-tad_context ta_tad;
+TaFeed taFeed;
 
 static void tactx_Recycle(TA_context* ctx);
 static TA_context *tactx_Find(u32 addr, bool allocnew = false);
@@ -35,6 +35,7 @@ void SetCurrentTARC(u32 addr)
 
 		//copy cached params
 		ta_tad = ta_ctx->tad;
+		taFeed.setLimit(true);
 	}
 	else
 	{
@@ -45,6 +46,7 @@ void SetCurrentTARC(u32 addr)
 		//clear context
 		ta_ctx=0;
 		ta_tad.Reset(0);
+		taFeed.setLimit(false);
 	}
 }
 

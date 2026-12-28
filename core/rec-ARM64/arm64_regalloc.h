@@ -58,13 +58,14 @@ struct Arm64RegAlloc : RegAlloc<eReg, eFReg, ALLOC_F64>
 		// Deadcast: off. The lazy write-back under the MMU (registers written back only where an access's translation misses,
 		// Arm64Assembler::genMmuSlowLookups) wrote stale host registers over the context: Armada's game, past its intro, never ran.
 		lazyMmuWriteback = false;
-		jdynInHostReg = true;		// Deadcast: the exits use w29 (RelinkBlock)
+		jdynInHostReg = true;		// Deadcast: the exits use w29 (genExit)
 		Unpin();
 		if (pinning)
 		{
 			for (int i = 0; i < 16; i++)
 				Pin((Sh4RegType)(reg_r0 + i), pinned_gregs[i]);
 			Pin(reg_sr_T, pinned_T);
+			Pin(reg_pc_dyn, W29);		// where the exits take it from
 			// Deadcast: FR0-FR15 too, in s16-s31
 			for (int i = 0; i < 16; i++)
 				Pin((Sh4RegType)(reg_fr_0 + i), (eReg)(S16 + i));

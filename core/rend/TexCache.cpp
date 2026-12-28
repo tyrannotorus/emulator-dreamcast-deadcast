@@ -70,19 +70,29 @@ static void vramlock_list_add(vram_block* block)
 {
 	u32 base = block->start / PAGE_SIZE;
 	u32 end = block->end / PAGE_SIZE;
+	// Pages not protected yet, each run of them in one call
+	u32 runStart = base;
+	const auto protect = [&runStart](u32 runEnd) {
+		if (runEnd != runStart)
+			addrspace::protectVram(runStart * PAGE_SIZE, (runEnd - runStart) * PAGE_SIZE);
+	};
 
 	for (u32 i = base; i <= end; i++)
 	{
 		std::vector<vram_block*>& list = VramLocks[i];
 		// If the list is empty then we need to protect vram, otherwise it's already been done
-		if (list.empty() || std::all_of(list.begin(), list.end(), [](vram_block *block) { return block == nullptr; }))
-			addrspace::protectVram(i * PAGE_SIZE, PAGE_SIZE);
+		if (std::any_of(list.begin(), list.end(), [](vram_block *block) { return block != nullptr; }))
+		{
+			protect(i);
+			runStart = i + 1;
+		}
 		auto it = std::find(list.begin(), list.end(), nullptr);
 		if (it != list.end())
 			*it = block;
 		else
 			list.push_back(block);
 	}
+	protect(end + 1);
 }
  
 static std::mutex vramlist_lock;
@@ -1112,8 +1122,7 @@ void BaseTextureCacheData::CheckCustomTexture()
 	}
 }
 
-void BaseTextureCacheData::SetDirectXColorOrder(bool enabled) {
-	pvrTexInfo = enabled ? directx::pvrTexInfo : opengl::pvrTexInfo;
+void BaseTextureCacheData::refreshPalettes() {
 	pal_needs_update = true;
 }
 

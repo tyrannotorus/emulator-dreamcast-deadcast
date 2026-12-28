@@ -94,6 +94,11 @@ public:
 				view = ((Texture *)poly.texture)->GetReadOnlyImageView();
 			}
 			const TextureKey key{ (u64)(VkImageView)view, (u64)(VkSampler)sampler };
+			if (key == lastTexture && lastTextureSet)
+			{
+				bindPerPoly(cmdBuffer, lastTextureSet);
+				return;
+			}
 			vk::DescriptorSet& set = textureDescSets[key];
 			if (!set)
 			{
@@ -104,6 +109,8 @@ public:
 					getContext()->GetDevice().updateDescriptorSets(vk::WriteDescriptorSet(set, 0, 0, vk::DescriptorType::eCombinedImageSampler, imageInfo), nullptr);
 				}
 			}
+			lastTexture = key;
+			lastTextureSet = set;
 			bindPerPoly(cmdBuffer, set);
 			return;
 		}
@@ -180,6 +187,7 @@ public:
 		perFrameDescSet = vk::DescriptorSet{};
 		perPolyDescSets.clear();
 		textureDescSets.clear();
+		lastTextureSet = vk::DescriptorSet();
 		boundPerPoly = vk::DescriptorSet();
 	}
 
@@ -216,6 +224,8 @@ private:
 	vk::DescriptorSet perFrameDescSet = {};
 	std::unordered_map<const void *, vk::DescriptorSet> perPolyDescSets;
 	std::unordered_map<TextureKey, vk::DescriptorSet, TextureKeyHash> textureDescSets;	// Deadcast: for the frame
+	TextureKey lastTexture{};				// Deadcast: looked up last there
+	vk::DescriptorSet lastTextureSet;
 	vk::DescriptorSet boundPerPoly;		// Deadcast: the set 1 bound in the command buffer
 
 	SamplerManager* samplerManager = nullptr;
@@ -264,9 +274,16 @@ public:
 	vk::Pipeline GetPipeline(u32 listType, bool sortTriangles, const PolyParam& pp, int gpuPalette, bool dithering, bool solidDepth)
 	{
 		u64 pipehash = hash(listType, sortTriangles, &pp, gpuPalette, dithering, solidDepth);
+		// Deadcast: the few a frame uses are found here
+		Found& found = lastFound[(pipehash * 0x9E3779B97F4A7C15ull) >> 58];
+		if (found.pipeline && found.hash == pipehash)
+			return found.pipeline;
 		const auto &pipeline = pipelines.find(pipehash);
 		if (pipeline != pipelines.end())
-			return pipeline->second.get();
+		{
+			found = { pipehash, pipeline->second.get() };
+			return found.pipeline;
+		}
 
 		CreatePipeline(listType, sortTriangles, pp, gpuPalette, dithering, solidDepth);
 
@@ -299,6 +316,7 @@ public:
 	{
 		pipelines.clear();
 		modVolPipelines.clear();
+		lastFound.fill({});
 	}
 
 	vk::PipelineLayout GetPipelineLayout() const { return *pipelineLayout; }
@@ -391,6 +409,13 @@ private:
 	void CreatePipeline(u32 listType, bool sortTriangles, const PolyParam& pp, int gpuPalette, bool dithering, bool solidDepth);
 
 	std::map<u64, vk::UniquePipeline> pipelines;
+	// Deadcast: GetPipeline's last, by their hash
+	struct Found
+	{
+		u64 hash;
+		vk::Pipeline pipeline;
+	};
+	std::array<Found, 64> lastFound{};
 	std::map<u32, vk::UniquePipeline> modVolPipelines;
 	std::map<u32, vk::UniquePipeline> depthPassPipelines;
 

@@ -19,24 +19,18 @@
     along with Flycast.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "ta_ctx.h"
+#include "ta_strips.h"
 #include "pvr_mem.h"
 #include "rend/TexCache.h"
 #include "cfg/option.h"
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <utility>
 #include <glm/glm.hpp>
 #include <glm/gtc/type_ptr.hpp>
 
-//
-// Check if a vertex has NaN or huge x,y,z values
-//
-static bool is_vertex_inf(const Vertex& vtx)
-{
-	// manic panic ghosts needs 1.0e25f for x and y
-	return std::isnan(vtx.x) || fabsf(vtx.x) > 1e25f
-			|| std::isnan(vtx.y) || fabsf(vtx.y) > 1e25f
-			|| std::isnan(vtx.z) || vtx.z > 3.4e37f;
-}
+using strips::isInfinite;
 
 struct IndexTrig
 {
@@ -99,17 +93,17 @@ void sortTriangles(rend_context& ctx, RenderPass& pass, const RenderPass& previo
 			z0 = getProjectedZ(v0, ctx.matrices[pp->mvMatrix].mat);
 			z1 = getProjectedZ(v1, ctx.matrices[pp->mvMatrix].mat);
 		}
-		else
+		else if (pp->suspect)
 		{
-			if (is_vertex_inf(*v0))
+			if (isInfinite(*v0))
 				v0 = nullptr;
-			if (is_vertex_inf(*v1))
+			if (isInfinite(*v1))
 				v1 = nullptr;
 		}
 		for (u32 i = 2; i < pp->count; i++)
 		{
 			const Vertex *v2 = &ctx.verts[pp->first + i];
-			if (!pp->isNaomi2() && is_vertex_inf(*v2))
+			if (pp->suspect && !pp->isNaomi2() && isInfinite(*v2))
 				v2 = nullptr;
 			if (v0 != nullptr && v1 != nullptr && v2 != nullptr)
 			{
@@ -158,9 +152,9 @@ void sortTriangles(rend_context& ctx, RenderPass& pass, const RenderPass& previo
 		int pid = triangleList[i].pid;
 		u32* midx = triangleList[i].vid;
 
-		ctx.idx.emplace_back(midx[0]);
-		ctx.idx.emplace_back(midx[1]);
-		ctx.idx.emplace_back(midx[2]);
+		u32 *out = ctx.idx.room(3);
+		memcpy(out, midx, 3 * sizeof(u32));
+		ctx.idx.setEnd(out + 3);
 
 		if (idx != pid)
 		{
@@ -194,9 +188,88 @@ void sortTriangles(rend_context& ctx, RenderPass& pass, const RenderPass& previo
 #endif
 }
 
-static bool operator<(const PolyParam& left, const PolyParam& right)
+//
+// Translucent lists (buildTranslucent). A list is as many short strips, and what is asked of one is what its vertices span
+// and how its polygon is drawn. So a strip is a small record (TranslucentStrip) that stays where it is, a polygon's state is
+// worked out once for all its strips (PolyState), and what is sorted and grouped is the strips' numbers.
+//
+namespace
 {
-	return left.zvZ < right.zvZ;
+struct PolyState
+{
+	u32 key;		// the same but for the low two bits: equivalentIgnoreCullingDirection. Those: the cull mode
+	u8 solid;		// markSolid
+	bool naomi2;
+};
+Storage<PolyState> polyStates;
+Storage<u32> order;		// the strips in the order they are drawn in
+
+constexpr u8 SolidAlpha = 254;	// games' own full alpha is often that
+enum : u8 {
+	CanBeSolid = 1,			// a pixel can hide what is behind it: its alpha 1, and nothing of the background kept then
+	CanBeSolidByAlpha = 2,	// if the vertices' alpha gets to SolidAlpha
+	AllSolid = 4,			// every pixel is so
+	AllSolidByAlpha = 8,	// if the vertices' alpha is nowhere below SolidAlpha
+};
+
+u8 solidity(const PolyParam& pp)
+{
+	if (pp.isp.ZWriteDis || pp.tsp.SrcSelect || pp.tsp.DstSelect
+			|| (pp.tsp.DstInstr != 0 && pp.tsp.DstInstr != 5)		// zero, 1 - source alpha
+			|| pp.tsp.FogCtrl == 3
+			|| (pp.pcw.Texture && pp.tsp.FilterMode > 1 && pp.tcw.MipMapped))	// a trilinear pass
+		return 0;
+	// the alpha: the texture's, the vertices', or both
+	const bool textureAlpha = pp.pcw.Texture && pp.tsp.ShadInstr != 2 && !pp.tsp.IgnoreTexA && pp.tcw.PixelFmt != PixelBumpMap;
+	const bool vertexAlpha = pp.tsp.UseAlpha && !(pp.pcw.Texture && pp.tsp.ShadInstr < 2);
+	if (textureAlpha && pp.texture != nullptr && !pp.texture->anySolidTexel)
+		return 0;
+	u8 solid = CanBeSolid | (vertexAlpha ? CanBeSolidByAlpha : 0);
+	if (pp.tsp.ColorClamp)
+		return solid;
+	if (pp.pcw.Texture)
+	{
+		if (pp.tcw.PixelFmt == PixelBumpMap)
+			return solid;
+		if (pp.tsp.ShadInstr != 2 && !pp.tsp.IgnoreTexA && (pp.texture == nullptr || !pp.texture->solidTexels))
+			return solid;
+		if (pp.tsp.ShadInstr < 2)
+			return solid | AllSolid;
+	}
+	return solid | AllSolid | (pp.tsp.UseAlpha ? AllSolidByAlpha : 0);
+}
+
+void describe(const std::vector<PolyParam>& polys)
+{
+	static std::vector<u32> table;	// polygons by their hash, plus 1
+	const u32 n = polys.size();
+	u32 bits = 6;
+	while ((1u << bits) < n * 2)
+		bits++;
+	table.assign(1u << bits, 0);
+	PolyState *states = (polyStates.clear(), polyStates.room(n));
+	polyStates.setEnd(states + n);
+	for (u32 i = 0; i < n; i++)
+	{
+		const PolyParam& pp = polys[i];
+		u32 same = i;
+		if (i != 0 && pp.equivalentIgnoreCullingDirection(polys[i - 1]))
+			same = states[i - 1].key >> 2;
+		else
+		{
+			u32 at = pp.equivalenceHash() >> (64 - bits);
+			for (; table[at] != 0; at = (at + 1) & ((1u << bits) - 1))
+				if (polys[table[at] - 1].equivalentIgnoreCullingDirection(pp))
+				{
+					same = table[at] - 1;
+					break;
+				}
+			if (same == i)
+				table[at] = i + 1;
+		}
+		states[i] = { same << 2 | pp.isp.CullMode, solidity(pp), pp.isNaomi2() };
+	}
+}
 }
 
 // Deadcast: the PowerVR sorts translucent polygons per pixel. Sorting strips by their farthest point
@@ -255,6 +328,13 @@ struct ScreenPlane
 	}
 };
 
+double screenArea(float x0, float y0, float x1, float y1)
+{
+	const double w = std::min(x1, 640.f) - std::max(x0, 0.f);
+	const double h = std::min(y1, 480.f) - std::max(y0, 0.f);
+	return w > 0 && h > 0 ? w * h : 0;
+}
+
 double screenArea(const Vertex *v, u32 count)
 {
 	float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
@@ -265,29 +345,29 @@ double screenArea(const Vertex *v, u32 count)
 		y0 = std::min(y0, v[i].y);
 		y1 = std::max(y1, v[i].y);
 	}
-	const double w = std::min(x1, 640.f) - std::max(x0, 0.f);
-	const double h = std::min(y1, 480.f) - std::max(y0, 0.f);
-	return w > 0 && h > 0 ? w * h : 0;
+	return screenArea(x0, y0, x1, y1);
 }
 }
 
-static void placeLargestPlane(PolyParam *first, PolyParam *end, rend_context& ctx)
+static void placeLargestPlane(const Storage<TranslucentStrip>& strips, const rend_context& ctx)
 {
 	// the largest strip on the screen that is a plane going away from the camera (1/w a quarter more
 	// at its nearest than at its farthest), as large as a quarter of the screen
 	ScreenPlane plane;
 	double largest = 640 * 480 / 4;
 	bool found = false;
-	for (PolyParam *pp = first; pp != end; pp++)
+	const u32 n = order.size();
+	for (u32 k = 0; k < n; k++)
 	{
-		if (pp->count < 3 || pp->isNaomi2())
+		const TranslucentStrip& s = strips[order[k]];
+		if (s.count < 3 || polyStates[s.poly].naomi2)
 			continue;
-		const Vertex *v = &ctx.verts[pp->first];
-		const double area = screenArea(v, pp->count);
+		const Vertex *v = &ctx.verts[s.first];
+		const double area = s.suspect ? screenArea(v, s.count) : screenArea(s.x0, s.y0, s.x1, s.y1);
 		if (area <= largest)
 			continue;
 		float nearest = v[0].z, farthest = v[0].z;
-		for (u32 i = 1; i < pp->count; i++)
+		for (u32 i = 1; i < s.count; i++)
 		{
 			nearest = std::max(nearest, v[i].z);
 			farthest = std::min(farthest, v[i].z);
@@ -295,10 +375,10 @@ static void placeLargestPlane(PolyParam *first, PolyParam *end, rend_context& ct
 		if (!(farthest > 0 && nearest > farthest * 1.25f))
 			continue;
 		ScreenPlane candidate;
-		if (!candidate.fit(v, pp->count))
+		if (!candidate.fit(v, s.count))
 			continue;
 		bool flat = true;
-		for (u32 i = 0; i < pp->count && flat; i++)
+		for (u32 i = 0; i < s.count && flat; i++)
 			flat = candidate.side(v[i]) == 0;
 		if (!flat)
 			continue;
@@ -309,97 +389,137 @@ static void placeLargestPlane(PolyParam *first, PolyParam *end, rend_context& ct
 	if (!found)
 		return;
 	// behind it: every vertex behind; on it: every vertex on it; the rest is in front
-	auto where = [&](const PolyParam& pp) {
-		if (pp.count == 0 || pp.isNaomi2())
+	const auto where = [&](const TranslucentStrip& s) {
+		if (s.count == 0 || polyStates[s.poly].naomi2)
 			return 1;
-		const Vertex *v = &ctx.verts[pp.first];
-		int lowest = 1, highest = -1;
-		for (u32 i = 0; i < pp.count; i++)
-		{
-			const int s = plane.side(v[i]);
-			lowest = std::min(lowest, s);
-			highest = std::max(highest, s);
-		}
-		return highest < 0 ? -1 : highest == 0 && lowest == 0 ? 0 : 1;
+		const Vertex *v = &ctx.verts[s.first];
+		const int side = plane.side(v[0]);
+		for (u32 i = 1; i < s.count && side <= 0; i++)
+			if (plane.side(v[i]) != side)
+				return 1;
+		return side;
 	};
-	PolyParam *middle = std::stable_partition(first, end, [&](const PolyParam& pp) { return where(pp) < 0; });
-	std::stable_partition(middle, end, [&](const PolyParam& pp) { return where(pp) == 0; });
-}
-
-void sortPolyParams(std::vector<PolyParam>& polys, int first, int end, rend_context& ctx)
-{
-	if (end - first <= 1)
-		return;
-
-	PolyParam * const pp_end = polys.data() + end;
-
-	for (PolyParam *pp = &polys[first]; pp != pp_end; pp++)
+	static Storage<u32> on, before;
+	on.clear();
+	before.clear();
+	u32 *behind = order.data(), *nextOn = on.room(n), *nextBefore = before.room(n);
+	for (u32 k = 0; k < n; k++)
 	{
-		if (pp->count < 3)
-		{
-			pp->zvZ = 0;
-		}
+		const u32 strip = order[k];
+		const int side = where(strips[strip]);
+		if (side < 0)
+			*behind++ = strip;
+		else if (side == 0)
+			*nextOn++ = strip;
 		else
-		{
-			Vertex *vtx = &ctx.verts[pp->first];
-			Vertex *vtx_end = vtx + pp->count;
-
-			if (pp->isNaomi2())
-			{
-				glm::mat4 mvMat = glm::make_mat4(ctx.matrices[pp->mvMatrix].mat);
-				glm::vec3 min{ 1e38f, 1e38f, 1e38f };
-				glm::vec3 max{ -1e38f, -1e38f, -1e38f };
-				while (vtx != vtx_end)
-				{
-					glm::vec3 pos{ vtx->x, vtx->y, vtx->z };
-					min = glm::min(min, pos);
-					max = glm::max(max, pos);
-					vtx++;
-				}
-				glm::vec4 center((min + max) / 2.f, 1);
-				glm::vec4 extents(max - glm::vec3(center), 0);
-				// transform
-				center = mvMat * center;
-				glm::vec3 extentX = mvMat * glm::vec4(extents.x, 0, 0, 0);
-				glm::vec3 extentY = mvMat * glm::vec4(0, extents.y, 0, 0);
-				glm::vec3 extentZ = mvMat * glm::vec4(0, 0, extents.z, 0);
-				// new AA extents
-				glm::vec3 newExtent = glm::abs(extentX) + glm::abs(extentY) + glm::abs(extentZ);
-
-				min = glm::vec3(center) - newExtent;
-				max = glm::vec3(center) + newExtent;
-
-				// project
-				pp->zvZ = -1 / std::min(min.z, max.z);
-			}
-			else
-			{
-				u32 zv = 0xFFFFFFFF;
-				while (vtx != vtx_end)
-				{
-					zv = std::min(zv, (u32&)vtx->z);
-					vtx++;
-				}
-
-				pp->zvZ = (f32&)zv;
-			}
-		}
+			*nextBefore++ = strip;
 	}
-
-	std::stable_sort(&polys[first], pp_end);
-	placeLargestPlane(&polys[first], pp_end, ctx);
+	behind = std::copy(on.data(), nextOn, behind);
+	std::copy(before.data(), nextBefore, behind);
 }
 
-namespace {
-struct Extent {
-	float x0 = 1e38f, y0 = 1e38f, z0 = 1e38f, x1 = -1e38f, y1 = -1e38f, z1 = -1e38f;
-	float laterZ0;	// the farthest point of this strip and all after it
-	u8 alpha0 = 255, alpha1 = 0;
-	bool unbounded = false;	// has a vertex at infinity or NaN
-};
+// The order of the keys, which are different all of them: by the byte from the lowest up, once there are many
+static u64 *sortKeys(u64 *keys, u64 *spare, u32 n)
+{
+	if (n <= 96)
+	{
+		for (u32 i = 1; i < n; i++)
+		{
+			const u64 key = keys[i];
+			u32 at = i;
+			for (; at != 0 && keys[at - 1] > key; at--)
+				keys[at] = keys[at - 1];
+			keys[at] = key;
+		}
+		return keys;
+	}
+	// (the low half, the strip's number, is in order as they come)
+	u32 counts[4][256] {};
+	for (u32 i = 0; i < n; i++)
+	{
+		const u32 key = keys[i] >> 32;
+		counts[0][key & 255]++;
+		counts[1][(key >> 8) & 255]++;
+		counts[2][(key >> 16) & 255]++;
+		counts[3][key >> 24]++;
+	}
+	for (u32 digit = 0; digit < 4; digit++)
+	{
+		const u32 shift = 32 + digit * 8;
+		u32 *places = counts[digit];
+		if (places[(keys[0] >> shift) & 255] == n)
+			continue;
+		u32 place = 0;
+		for (u32 i = 0; i < 256; i++)
+			place += std::exchange(places[i], place);
+		for (u32 i = 0; i < n; i++)
+			spare[places[(keys[i] >> shift) & 255]++] = keys[i];
+		std::swap(keys, spare);
+	}
+	return keys;
 }
 
-// Deadcast (markSolidTranslucent): does the GPU cull triangle i of a strip
+// The strips from the farthest to the nearest by their farthest point, those alike in the order they came
+static void sortStrips(Storage<TranslucentStrip>& strips, const std::vector<PolyParam>& polys, const rend_context& ctx)
+{
+	static Storage<u64> storage;
+	const u32 n = strips.size();
+	storage.clear();
+	u64 *keys = storage.room(n * 2);
+	bool sorted = true;
+	for (u32 i = 0; i < n; i++)
+	{
+		TranslucentStrip& s = strips[i];
+		if (s.count < 3)
+			s.depth = 0;
+		else if (polyStates[s.poly].naomi2)
+		{
+			const Vertex *vtx = &ctx.verts[s.first];
+			const Vertex * const end = vtx + s.count;
+			glm::mat4 mvMat = glm::make_mat4(ctx.matrices[polys[s.poly].mvMatrix].mat);
+			glm::vec3 min{ 1e38f, 1e38f, 1e38f };
+			glm::vec3 max{ -1e38f, -1e38f, -1e38f };
+			for (; vtx != end; vtx++)
+			{
+				glm::vec3 pos{ vtx->x, vtx->y, vtx->z };
+				min = glm::min(min, pos);
+				max = glm::max(max, pos);
+			}
+			glm::vec4 center((min + max) / 2.f, 1);
+			glm::vec4 extents(max - glm::vec3(center), 0);
+			// transform
+			center = mvMat * center;
+			glm::vec3 extentX = mvMat * glm::vec4(extents.x, 0, 0, 0);
+			glm::vec3 extentY = mvMat * glm::vec4(0, extents.y, 0, 0);
+			glm::vec3 extentZ = mvMat * glm::vec4(0, 0, extents.z, 0);
+			// new AA extents
+			glm::vec3 newExtent = glm::abs(extentX) + glm::abs(extentY) + glm::abs(extentZ);
+
+			min = glm::vec3(center) - newExtent;
+			max = glm::vec3(center) + newExtent;
+
+			// project
+			const float z = -1 / std::min(min.z, max.z);
+			memcpy(&s.depth, &z, sizeof(z));
+		}
+		// the bits in the order of the floats, -0 with 0
+		float z;
+		memcpy(&z, &s.depth, sizeof(z));
+		z += 0.f;
+		u32 key;
+		memcpy(&key, &z, sizeof(z));
+		key ^= (u32)((s32)key >> 31) | 0x80000000;
+		keys[i] = (u64)key << 32 | i;
+		sorted = sorted && (i == 0 || keys[i - 1] < keys[i]);
+	}
+	if (sorted)
+		return;
+	keys = sortKeys(keys, keys + n, n);
+	for (u32 i = 0; i < n; i++)
+		order[i] = (u32)keys[i];
+}
+
+// Deadcast (markSolid): does the GPU cull triangle i of a strip
 static inline bool isCulled(const Vertex *t, u32 cullMode, u32 i)
 {
 	if (cullMode < 2)
@@ -501,36 +621,64 @@ static bool isPositiveInBoth(const Vertex *s, const Vertex *t, const double plan
 	return false;
 }
 
-// Does strip b have a point behind strip a where both are drawn. meet: their boxes and the screen intersected, and
-// b's farthest depth
-static bool reachesBehind(const Vertex *a, u32 countA, u32 cullA, const Vertex *b, u32 countB, u32 cullB, const Extent& meet)
+// The lanes x, y and z are all set
+static inline bool inAll(uint32x4_t lanes) {
+	return (~vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(lanes)), 0) & 0xffffffffffffull) == 0;
+}
+
+// Does strip b have a point behind strip a where both are drawn. low, high: their boxes and the screen intersected (x, y),
+// and as low z b's farthest depth
+static bool reachesBehind(const Vertex *a, u32 countA, u32 cullA, const Vertex *b, u32 countB, u32 cullB, float32x4_t low, float32x4_t high)
 {
+	const auto load = [](const Vertex& vtx) { return vld1q_f32(&vtx.x); };
+	constexpr float None = -std::numeric_limits<float>::infinity(), Any = std::numeric_limits<float>::infinity();
+	static constexpr float Wider[4] = { 0.5f, 0.5f, None, None };
+	const float32x4_t wider = vld1q_f32(Wider);
+	float32x4_t s1 = load(a[0]), s2 = load(a[1]);
+	float32x4_t lowS = vminq_f32(s1, s2), highS = vmaxq_f32(s1, s2);	// the last edge
 	for (u32 i = 0; i + 2 < countA; i++)
 	{
 		const Vertex *s = &a[i];
-		const float sx0 = std::max(std::min(std::min(s[0].x, s[1].x), s[2].x), meet.x0);
-		const float sx1 = std::min(std::max(std::max(s[0].x, s[1].x), s[2].x), meet.x1);
-		const float sy0 = std::max(std::min(std::min(s[0].y, s[1].y), s[2].y), meet.y0);
-		const float sy1 = std::min(std::max(std::max(s[0].y, s[1].y), s[2].y), meet.y1);
-		const float sz1 = std::max(std::max(s[0].z, s[1].z), s[2].z);
-		if (sx1 - sx0 <= 0.5f || sy1 - sy0 <= 0.5f || meet.z0 >= sz1)
+		s1 = s2;
+		s2 = load(s[2]);
+		const float32x4_t lowest = vminq_f32(lowS, s2), highest = vmaxq_f32(highS, s2);
+		lowS = vminq_f32(s1, s2);
+		highS = vmaxq_f32(s1, s2);
+		const float32x4_t low0 = vmaxq_f32(lowest, low), high0 = vminq_f32(highest, high);
+		// (z: b gets behind the nearest of this triangle)
+		if (!inAll(vandq_u32(vcgtq_f32(vsubq_f32(high0, low0), wider), vcgtq_f32(highest, low))))
 			continue;
-		double planeS[3];
-		if (isCulled(s, cullA, i) || !depthPlane(s, planeS))
+		if (isCulled(s, cullA, i))
 			continue;
+		const float sz1 = vgetq_lane_f32(highest, 2);
 		const float margin = sz1 * 2e-5f;	// the same surface: not behind
+		const float32x4_t farther = vsetq_lane_f32(sz1 - margin, vdupq_n_f32(Any), 2);
+		double planeS[3];
+		bool planar = false;
+		float32x4_t t1 = load(b[0]), t2 = load(b[1]);
+		float32x4_t lowT = vminq_f32(t1, t2), highT = vmaxq_f32(t1, t2);
 		for (u32 j = 0; j + 2 < countB; j++)
 		{
 			const Vertex *t = &b[j];
-			const float x0 = std::max(sx0, std::min(std::min(t[0].x, t[1].x), t[2].x));
-			const float x1 = std::min(sx1, std::max(std::max(t[0].x, t[1].x), t[2].x));
-			const float y0 = std::max(sy0, std::min(std::min(t[0].y, t[1].y), t[2].y));
-			const float y1 = std::min(sy1, std::max(std::max(t[0].y, t[1].y), t[2].y));
-			if (x1 - x0 <= 0.5f || y1 - y0 <= 0.5f || std::min(std::min(t[0].z, t[1].z), t[2].z) >= sz1 - margin)
+			t1 = t2;
+			t2 = load(t[2]);
+			const float32x4_t lowest = vminq_f32(lowT, t2), highest = vmaxq_f32(highT, t2);
+			lowT = vminq_f32(t1, t2);
+			highT = vmaxq_f32(t1, t2);
+			const float32x4_t low1 = vmaxq_f32(low0, lowest), high1 = vminq_f32(high0, highest);
+			if (!inAll(vandq_u32(vcgtq_f32(vsubq_f32(high1, low1), wider), vcltq_f32(lowest, farther))))
 				continue;
+			if (!planar)
+			{
+				if (!depthPlane(s, planeS))
+					break;
+				planar = true;
+			}
 			double planeT[3];
 			if (isCulled(t, cullB, j) || !depthPlane(t, planeT))
 				continue;
+			const float x0 = vgetq_lane_f32(low1, 0), y0 = vgetq_lane_f32(low1, 1);
+			const float x1 = vgetq_lane_f32(high1, 0), y1 = vgetq_lane_f32(high1, 1);
 			// how far behind s it gets where their boxes meet, at most, then where they do
 			const double gap[3] = { planeS[0] - planeT[0], planeS[1] - planeT[1], planeS[2] - planeT[2] - margin };
 			if (gap[2] + std::max(gap[0] * x0, gap[0] * x1) + std::max(gap[1] * y0, gap[1] * y1) > 0
@@ -545,111 +693,93 @@ static bool reachesBehind(const Vertex *a, u32 countA, u32 cullA, const Vertex *
 // a later strip can still reach behind an earlier one. Such an earlier strip writes its solid pixels' depth so the
 // depth test drops what they hide: as it is drawn if all its pixels are solid, else in a pass before the list
 // (Drawer::DrawSolidDepth). Other pixels still blend in strip order.
-void markSolidTranslucent(std::vector<PolyParam>& polys, int first, int end, const rend_context& ctx)
+static void markSolid(Storage<TranslucentStrip>& strips, const rend_context& ctx)
 {
-	static std::vector<Extent> extents;
-	extents.assign(end - first, Extent());
-	float laterZ0 = 1e38f;
-	for (int i = end - 1; i >= first; i--)
+	// the strips' boxes, in the order they are drawn in. later: the farthest point of a strip and all after it
+	static Storage<float> storage;
+	const u32 n = order.size();
+	const u32 stride = n + 4;	// (read four at a time)
+	storage.clear();
+	float * const boxX0 = storage.room(stride * 6);
+	float * const boxY0 = boxX0 + stride, * const boxZ0 = boxY0 + stride;
+	float * const boxX1 = boxZ0 + stride, * const boxY1 = boxX1 + stride, * const later = boxY1 + stride;
+	for (u32 k = n; k < stride; k++)
 	{
-		const PolyParam& pp = polys[i];
-		Extent& e = extents[i - first];
-		if (pp.count >= 3 && !pp.isNaomi2())
-			for (u32 v = pp.first; v < pp.first + pp.count; v++)
-			{
-				const Vertex& vtx = ctx.verts[v];
-				if (is_vertex_inf(vtx))
-				{
-					e.unbounded = true;
-					continue;
-				}
-				e.x0 = std::min(e.x0, vtx.x);
-				e.x1 = std::max(e.x1, vtx.x);
-				e.y0 = std::min(e.y0, vtx.y);
-				e.y1 = std::max(e.y1, vtx.y);
-				e.z0 = std::min(e.z0, vtx.z);
-				e.z1 = std::max(e.z1, vtx.z);
-				e.alpha0 = std::min(e.alpha0, vtx.col[3]);
-				e.alpha1 = std::max(e.alpha1, vtx.col[3]);
-			}
-		laterZ0 = std::min(laterZ0, e.z0);
-		e.laterZ0 = laterZ0;
+		boxX0[k] = boxY0[k] = boxZ0[k] = later[k] = 1e38f;
+		boxX1[k] = boxY1[k] = -1e38f;
 	}
-	constexpr u8 SolidAlpha = 254;	// games' own full alpha is often that
-	// can a pixel of the strip hide what is behind it: its alpha 1, and nothing of the background kept then
-	const auto canBeSolid = [](const PolyParam& pp, const Extent& e) {
-		if (pp.isp.ZWriteDis || pp.tsp.SrcSelect || pp.tsp.DstSelect
-				|| (pp.tsp.DstInstr != 0 && pp.tsp.DstInstr != 5)		// zero, 1 - source alpha
-				|| pp.tsp.FogCtrl == 3
-				|| (pp.pcw.Texture && pp.tsp.FilterMode > 1 && pp.tcw.MipMapped))	// a trilinear pass
-			return false;
-		// the alpha: the texture's, the vertices', or both
-		const bool textureAlpha = pp.pcw.Texture && pp.tsp.ShadInstr != 2 && !pp.tsp.IgnoreTexA && pp.tcw.PixelFmt != PixelBumpMap;
-		const bool vertexAlpha = pp.tsp.UseAlpha && !(pp.pcw.Texture && pp.tsp.ShadInstr < 2);
-		return (!textureAlpha || pp.texture == nullptr || pp.texture->anySolidTexel) && (!vertexAlpha || e.alpha1 >= SolidAlpha);
-	};
-	// is every pixel of a strip that can be solid
-	const auto isAllSolid = [](const PolyParam& pp, const Extent& e) {
-		if (pp.tsp.ColorClamp)
-			return false;
-		if (pp.pcw.Texture)
+	for (u32 k = n; k-- != 0; )
+	{
+		const TranslucentStrip& s = strips[order[k]];
+		if (s.count >= 3 && !polyStates[s.poly].naomi2)
 		{
-			if (pp.tcw.PixelFmt == PixelBumpMap)
-				return false;
-			if (pp.tsp.ShadInstr != 2 && !pp.tsp.IgnoreTexA && (pp.texture == nullptr || !pp.texture->solidTexels))
-				return false;
-			if (pp.tsp.ShadInstr < 2)
-				return true;
+			boxX0[k] = s.x0;
+			boxY0[k] = s.y0;
+			boxZ0[k] = s.z0;
+			boxX1[k] = s.x1;
+			boxY1[k] = s.y1;
 		}
-		return !pp.tsp.UseAlpha || e.alpha0 >= SolidAlpha;
-	};
+		else
+		{
+			// draws nothing, or is not looked at
+			boxX0[k] = boxY0[k] = boxZ0[k] = 1e38f;
+			boxX1[k] = boxY1[k] = -1e38f;
+		}
+		later[k] = std::min(later[k + 1], boxZ0[k]);
+	}
 	// the screen (a widescreen picture goes past its sides)
 	const float screenX0 = config::Widescreen ? -1e38f : 0.f;
 	const float screenX1 = config::Widescreen ? 1e38f : (float)ctx.globClip.x;
 	const float screenY1 = (float)ctx.globClip.y;
-	for (int i = first; i < end; i++)
+	const float32x4_t half = vdupq_n_f32(0.5f);
+	for (u32 k = 0; k < n; k++)
 	{
-		PolyParam& pp = polys[i];
-		pp.solidDepth = false;
-		const Extent& e = extents[i - first];
-		if (e.x0 > e.x1)
+		TranslucentStrip& s = strips[order[k]];
+		const PolyState& state = polyStates[s.poly];
+		s.solidDepth = false;
+		if (boxX0[k] > boxX1[k])
 		{
-			pp.allSolid = !pp.isNaomi2();	// draws nothing: no say in the strip it is merged with
+			s.allSolid = !state.naomi2;	// draws nothing: no say in the strip it is merged with
 			continue;
 		}
-		pp.allSolid = false;
-		if (!canBeSolid(pp, e))
+		s.allSolid = false;
+		if (!(state.solid & CanBeSolid) || ((state.solid & CanBeSolidByAlpha) && s.alpha1 < SolidAlpha))
 			continue;
-		pp.allSolid = isAllSolid(pp, e);
+		s.allSolid = (state.solid & AllSolid) && (!(state.solid & AllSolidByAlpha) || s.alpha0 >= SolidAlpha);
 		// its part of the screen
-		Extent on = e;
-		on.x0 = std::max(on.x0, screenX0);
-		on.x1 = std::min(on.x1, screenX1);
-		on.y0 = std::max(on.y0, 0.f);
-		on.y1 = std::min(on.y1, screenY1);
-		if (on.x1 - on.x0 <= 0.5f || on.y1 - on.y0 <= 0.5f)
+		const float x0 = std::max(s.x0, screenX0), x1 = std::min(s.x1, screenX1);
+		const float y0 = std::max(s.y0, 0.f), y1 = std::min(s.y1, screenY1);
+		if (x1 - x0 <= 0.5f || y1 - y0 <= 0.5f)
 			continue;
-		for (int j = i + 1; j < end && extents[j - first].laterZ0 < e.z1; j++)
+		const float32x4_t onX0 = vdupq_n_f32(x0), onX1 = vdupq_n_f32(x1), onY0 = vdupq_n_f32(y0), onY1 = vdupq_n_f32(y1);
+		const float32x4_t nearest = vdupq_n_f32(s.z1);
+		for (u32 j = k + 1; later[j] < s.z1; j += 4)
 		{
-			const Extent& later = extents[j - first];
-			if (later.z0 >= e.z1 || later.x0 >= on.x1 || on.x0 >= later.x1 || later.y0 >= on.y1 || on.y0 >= later.y1)
-				continue;
-			Extent meet;
-			meet.x0 = std::max(on.x0, later.x0);
-			meet.x1 = std::min(on.x1, later.x1);
-			meet.y0 = std::max(on.y0, later.y0);
-			meet.y1 = std::min(on.y1, later.y1);
-			meet.z0 = later.z0;
-			if (meet.x1 - meet.x0 <= 0.5f || meet.y1 - meet.y0 <= 0.5f)
-				continue;
-			// a vertex at infinity: assume it does
-			if (e.unbounded || later.unbounded
-					|| reachesBehind(&ctx.verts[pp.first], pp.count, pp.isp.CullMode,
-							&ctx.verts[polys[j].first], polys[j].count, polys[j].isp.CullMode, meet))
+			// those that meet it on the screen, and get behind its nearest point
+			const float32x4_t meetX0 = vmaxq_f32(onX0, vld1q_f32(boxX0 + j)), meetX1 = vminq_f32(onX1, vld1q_f32(boxX1 + j));
+			const float32x4_t meetY0 = vmaxq_f32(onY0, vld1q_f32(boxY0 + j)), meetY1 = vminq_f32(onY1, vld1q_f32(boxY1 + j));
+			const uint32x4_t meets = vandq_u32(vandq_u32(vcgtq_f32(vsubq_f32(meetX1, meetX0), half), vcgtq_f32(vsubq_f32(meetY1, meetY0), half)),
+					vcltq_f32(vld1q_f32(boxZ0 + j), nearest));
+			for (u64 left = vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(meets)), 0); left != 0; )
 			{
-				pp.solidDepth = true;
-				break;
+				const u32 lane = __builtin_ctzll(left) >> 4;
+				left &= ~(0xffffull << (lane * 16));
+				const TranslucentStrip& t = strips[order[j + lane]];
+				// a vertex at infinity: assume it does
+				if (s.unbounded || t.unbounded)
+					s.solidDepth = true;
+				else
+				{
+					const float32x4_t low { std::max(x0, t.x0), std::max(y0, t.y0), t.z0, 0.f };
+					const float32x4_t high { std::min(x1, t.x1), std::min(y1, t.y1), 1e38f, 0.f };
+					s.solidDepth = reachesBehind(&ctx.verts[s.first], s.count, state.key & 3,
+							&ctx.verts[t.first], t.count, polyStates[t.poly].key & 3, low, high);
+				}
+				if (s.solidDepth)
+					break;
 			}
+			if (s.solidDepth)
+				break;
 		}
 	}
 }
@@ -715,77 +845,76 @@ int getTAContextAddresses(u32 *addresses)
 	return count;
 }
 
-void fix_texture_bleeding(const std::vector<PolyParam>& polys, int first, int end, rend_context& ctx)
+void fix_texture_bleeding(const PolyParam& poly, u32 first, u32 count, rend_context& ctx)
 {
-	auto pp_end = polys.begin() + end;
-	for (auto pp = polys.begin() + first; pp != pp_end; ++pp)
+	if (!poly.pcw.Texture || count < 3 || poly.isNaomi2())
+		return;
+	// Find polygons that are facing the camera (constant z)
+	// and only use 0 and 1 for U and V (some tolerance around 1 for SA2)
+	// then apply a half-pixel correction on U and V.
+	const u32 last = first + count;
+	float z = 0.f;
+	for (u32 idx = first; idx < last; idx++)
 	{
-		if (!pp->pcw.Texture || pp->count < 3 || pp->isNaomi2())
-			continue;
-		// Find polygons that are facing the camera (constant z)
-		// and only use 0 and 1 for U and V (some tolerance around 1 for SA2)
-		// then apply a half-pixel correction on U and V.
-		const u32 last = pp->first + pp->count;
-		bool need_fixing = true;
-		float z = 0.f;
-		for (u32 idx = pp->first; idx < last && need_fixing; idx++)
-		{
-			Vertex& vtx = ctx.verts[idx];
+		const Vertex& vtx = ctx.verts[idx];
 
-			if (vtx.u != 0.f && (vtx.u <= 0.995f || vtx.u > 1.f))
-				need_fixing = false;
-			else if (vtx.v != 0.f && (vtx.v <= 0.995f || vtx.v > 1.f))
-				need_fixing = false;
-			else if (idx == pp->first)
-				z = vtx.z;
-			else if (z != vtx.z)
-				need_fixing = false;
-		}
-		if (!need_fixing)
-			continue;
-		u32 tex_width = 8 << pp->tsp.TexU;
-		u32 tex_height = 8 << pp->tsp.TexV;
-		for (u32 idx = pp->first; idx < last; idx++)
-		{
-			Vertex& vtx = ctx.verts[idx];
-			if (vtx.u > 0.995f)
-				vtx.u = 1.f;
-			vtx.u = (0.5f + vtx.u * (tex_width - 1)) / tex_width;
-			if (vtx.v > 0.995f)
-				vtx.v = 1.f;
-			vtx.v = (0.5f + vtx.v * (tex_height - 1)) / tex_height;
-		}
+		if (vtx.u != 0.f && (vtx.u <= 0.995f || vtx.u > 1.f))
+			return;
+		if (vtx.v != 0.f && (vtx.v <= 0.995f || vtx.v > 1.f))
+			return;
+		if (idx == first)
+			z = vtx.z;
+		else if (z != vtx.z)
+			return;
+	}
+	u32 tex_width = 8 << poly.tsp.TexU;
+	u32 tex_height = 8 << poly.tsp.TexV;
+	for (u32 idx = first; idx < last; idx++)
+	{
+		Vertex& vtx = ctx.verts[idx];
+		if (vtx.u > 0.995f)
+			vtx.u = 1.f;
+		vtx.u = (0.5f + vtx.u * (tex_width - 1)) / tex_width;
+		if (vtx.v > 0.995f)
+			vtx.v = 1.f;
+		vtx.v = (0.5f + vtx.v * (tex_height - 1)) / tex_height;
 	}
 }
 
+void fix_texture_bleeding(const std::vector<PolyParam>& polys, int first, int end, rend_context& ctx)
+{
+	for (int i = first; i < end; i++)
+		fix_texture_bleeding(polys[i], polys[i].first, polys[i].count, ctx);
+}
+
 //
-// Translucent regroup: before the translucent index is made, a polygon moves back to join
-// an earlier group drawn the same way when it shares no pixel with any polygon it passes, and the index builder then
-// draws each group as one. Every pixel still gets its polygons in their order, and each polygon is drawn from the same
+// Translucent regroup: a strip moves back to join an earlier group drawn the same way when it shares no pixel with any
+// strip it passes, and each group is drawn as one polygon. Every pixel still gets its polygons in their order, and each polygon is drawn from the same
 // vertices in the same order, so the picture is the same:
 // - What a polygon covers is bounded by the screen box of its vertices (the vertex shader keeps w at 1 without native
 //   depth interpolation, and a pixel is drawn when its centre is inside a triangle); boxes count as apart only with a
 //   pixel between them.
-// - The index builder merges a culled polygon into a neighbour of the other cull direction by turning its strip around
-//   (a repeated vertex), which moves the edge ties between its own triangles. So what moves is a run of polygons the
-//   index builder would merge anyway (a unit, its turns kept); it joins only a group whose first polygon has its first
-//   polygon's cull mode, and the index builder then merges along the groups rather than by adjacency.
+// - A culled strip is merged with one of the other cull direction by turning it around (a repeated vertex), which moves the
+//   edge ties between its own triangles. So what moves is a run of strips that are merged anyway (a unit, its turns
+//   kept); it joins only a group whose first strip has its first strip's cull mode.
 // - Naomi 2 polygons, whose vertices are transformed later, are never passed.
 // A group's box is the union of its polygons', so passing it is checked against all of them at once.
 //
-// whether makePrimRestartIndex puts an index down for the polygon (its loop, without the indices)
-static bool pushesIndex(const PolyParam& pp, const rend_context& ctx)
+// whether an index is put down for the strip (strips::indexStrip, without the indices)
+static bool pushesIndex(const TranslucentStrip& s, bool naomi2, const rend_context& ctx)
 {
-	for (u32 i = 0; i < pp.count; i++)
+	if (!s.suspect || naomi2)
+		return s.count != 0;
+	for (u32 i = 0; i < s.count; i++)
 	{
-		if (pp.isNaomi2() || !is_vertex_inf(ctx.verts[pp.first + i]))
+		if (!isInfinite(ctx.verts[s.first + i]))
 			return true;
-		while (i < pp.count - 1)
+		while (i < s.count - 1)
 		{
-			if (!is_vertex_inf(ctx.verts[pp.first + i + 1]))
+			if (!isInfinite(ctx.verts[s.first + i + 1]))
 			{
-				if (pp.count - (i + 1) < 3)
-					i = pp.count - 1;
+				if (s.count - (i + 1) < 3)
+					i = s.count - 1;
 				break;
 			}
 			i++;
@@ -794,190 +923,218 @@ static bool pushesIndex(const PolyParam& pp, const rend_context& ctx)
 	return false;
 }
 
-static std::vector<u8> regroupJoins;	// for each polygon from first: merged into the polygon before it
-
-const u8 *regroupTranslucent(std::vector<PolyParam>& polys, int first, int end, bool baseMerge, const rend_context& ctx)
+// A strip's polygon, for the renderer
+static void fill(PolyParam& pp, const PolyParam& poly, const TranslucentStrip& s, bool sorted)
 {
-	if (end - first < 2)
-		return nullptr;
-	struct Box {
-		float x0 = 1e38f, y0 = 1e38f, x1 = -1e38f, y1 = -1e38f;
-		bool empty() const { return x0 > x1; }
-		void add(const Box& b) { x0 = std::min(x0, b.x0); y0 = std::min(y0, b.y0); x1 = std::max(x1, b.x1); y1 = std::max(y1, b.y1); }
-		bool near(const Box& b) const {
-			constexpr float Margin = 1.f;
-			return !empty() && !b.empty() && x0 <= b.x1 + Margin && b.x0 <= x1 + Margin && y0 <= b.y1 + Margin && b.y0 <= y1 + Margin;
-		}
-	};
-	struct Unit { u32 begin, end; Box box; bool barrier; };
-	struct Group { u32 head; Box box; bool barrier; };
-	constexpr int MaxLookBack = 64;
-	static std::vector<Unit> units;
-	static std::vector<Group> groups;
-	static std::vector<std::pair<u32, u32>> order;	// group, unit
-	static std::vector<PolyParam> moved;
-	units.clear();
-	groups.clear();
-	order.clear();
+	pp = poly;
+	pp.first = s.first;
+	pp.count = s.count;
+	pp.suspect = s.suspect;
+	pp.solidDepth = s.solidDepth;
+	pp.allSolid = s.allSolid;
+	const u32 z = sorted ? s.depth : 0;
+	memcpy(&pp.zvZ, &z, sizeof(z));
+}
 
-	// the runs makePrimRestartIndex would merge in this order
-	for (int i = first; i < end; i++)
+// The strips grouped, each group with its index in one polygon at the end of the context's list.
+// merge: strips drawn the same way that follow each other are merged, wherever they are on the screen
+static void groupStrips(rend_context& ctx, const std::vector<PolyParam>& polys, const Storage<TranslucentStrip>& strips, bool merge, bool sorted)
+{
+	constexpr int MaxLookBack = 64;
+	constexpr u32 Spare = 4;	// read four at a time, from the last down
+	constexpr u32 None = ~0u;
+	const u32 n = order.size();
+	const u32 stride = n + Spare;
+
+	// the groups: their boxes (x1 and y1 with the pixel added that must be between two), what draws them, and their strips,
+	// by the place in the order: each has the next of its group
+	static Storage<float> boxes;
+	static Storage<u32> links;
+	boxes.clear();
+	links.clear();
+	float * const groupX0 = boxes.room(stride * 4) + Spare;
+	float * const groupY0 = groupX0 + stride, * const groupX1 = groupY0 + stride, * const groupY1 = groupX1 + stride;
+	u32 * const groupKey = links.room(stride * 4) + Spare;
+	u32 * const groupFirst = groupKey + stride, * const groupLast = groupFirst + stride, * const next = groupLast + stride - Spare;
+	const float32x4_t margin = vdupq_n_f32(1.f);
+	int groups = 0;
+	int barrier = 0;		// the group after the last that none passes
+	bool moved = false;
+	for (u32 k = 0; k < n; )
 	{
-		const PolyParam& pp = polys[i];
-		Box box;
-		if (!pp.isNaomi2())
-			for (u32 v = pp.first; v < pp.first + pp.count; v++)
-			{
-				const Vertex& vtx = ctx.verts[v];
-				if (is_vertex_inf(vtx))
-					continue;
-				box.add({ vtx.x, vtx.y, vtx.x, vtx.y });
-			}
-		// (a run of Naomi 2 polygons is merged as any other, and stays where it is)
-		if (baseMerge && !units.empty() && pp.equivalentIgnoreCullingDirection(polys[units.back().begin])
-				&& pushesIndex(polys[units.back().begin], ctx))
-		{
-			units.back().end = i + 1;
-			units.back().box.add(box);
-		}
-		else
-			units.push_back({ (u32)i, (u32)i + 1, box, pp.isNaomi2() });
-	}
-	bool movedAny = false;
-	for (u32 u = 0; u < units.size(); u++)
-	{
-		const Unit& unit = units[u];
-		const PolyParam& head = polys[unit.begin];
+		// a unit: strips merged anyway
+		const TranslucentStrip& head = strips[order[k]];
+		const PolyState& state = polyStates[head.poly];
+		float32x4_t low = vld1q_f32(&head.x0), high = vld1q_f32(&head.x1);
+		u32 end = k + 1;
+		next[k] = None;
+		if (merge && end < n && (polyStates[strips[order[end]].poly].key ^ state.key) < 4 && pushesIndex(head, state.naomi2, ctx))
+			do {
+				const TranslucentStrip& s = strips[order[end]];
+				low = vminq_f32(low, vld1q_f32(&s.x0));
+				high = vmaxq_f32(high, vld1q_f32(&s.x1));
+				next[end - 1] = end;
+				next[end] = None;
+				end++;
+			} while (end < n && (polyStates[strips[order[end]].poly].key ^ state.key) < 4);
+		high = vaddq_f32(high, margin);
+
 		int target = -1;
-		if (!unit.barrier)
-			for (int g = (int)groups.size() - 1, n = 0; g >= 0 && n < MaxLookBack; g--, n++)
+		if (!state.naomi2)
+		{
+			// the nearest group before it that is drawn the same way, if it meets none on the way there
+			const u32 mask = (state.key & 3) < 2 ? ~3u : ~0u;
+			const uint32x4_t masks = vdupq_n_u32(mask), key = vdupq_n_u32(state.key & mask);
+			const int stop = std::max(groups - MaxLookBack, barrier);
+			for (int g = groups - 4; g + 3 >= stop; g -= 4)
 			{
-				const Group& gr = groups[g];
-				if (gr.barrier)
-					break;
-				const PolyParam& gh = polys[gr.head];
-				if (gh.equivalentIgnoreCullingDirection(head) && (head.isp.CullMode < 2 || gh.isp.CullMode == head.isp.CullMode))
-				{
-					target = g;
-					break;
-				}
-				if (gr.box.near(unit.box))
-					break;
+				const uint32x4_t same = vceqq_u32(vandq_u32(vld1q_u32(groupKey + g), masks), key);
+				const uint32x4_t meetsX = vandq_u32(vcleq_f32(vld1q_f32(groupX0 + g), vdupq_laneq_f32(high, 0)),
+						vcgeq_f32(vld1q_f32(groupX1 + g), vdupq_laneq_f32(low, 0)));
+				const uint32x4_t meetsY = vandq_u32(vcleq_f32(vld1q_f32(groupY0 + g), vdupq_laneq_f32(high, 1)),
+						vcgeq_f32(vld1q_f32(groupY1 + g), vdupq_laneq_f32(low, 1)));
+				const uint32x4_t either = vorrq_u32(same, vandq_u32(meetsX, meetsY));
+				const u64 lanes = vget_lane_u64(vreinterpret_u64_u16(vmovn_u32(either)), 0);
+				if (lanes == 0)
+					continue;
+				const int at = g + 3 - (__builtin_clzll(lanes) >> 4);
+				if (at >= stop && (groupKey[at] & mask) == (state.key & mask))
+					target = at;
+				break;
 			}
+		}
 		if (target == -1)
 		{
-			groups.push_back({ unit.begin, unit.box, unit.barrier });
-			target = (int)groups.size() - 1;
+			target = groups++;
+			groupKey[target] = state.key;
+			groupFirst[target] = k;
+			groupX0[target] = vgetq_lane_f32(low, 0);
+			groupY0[target] = vgetq_lane_f32(low, 1);
+			groupX1[target] = vgetq_lane_f32(high, 0);
+			groupY1[target] = vgetq_lane_f32(high, 1);
+			if (state.naomi2)
+				barrier = groups;
 		}
 		else
 		{
-			if (target != (int)groups.size() - 1)
-				movedAny = true;
-			groups[target].box.add(unit.box);
+			moved = moved || target != groups - 1;
+			next[groupLast[target]] = k;
+			groupX0[target] = std::min(groupX0[target], vgetq_lane_f32(low, 0));
+			groupY0[target] = std::min(groupY0[target], vgetq_lane_f32(low, 1));
+			groupX1[target] = std::max(groupX1[target], vgetq_lane_f32(high, 0));
+			groupY1[target] = std::max(groupY1[target], vgetq_lane_f32(high, 1));
 		}
-		order.emplace_back((u32)target, u);
+		groupLast[target] = end - 1;
+		k = end;
 	}
-	if (!movedAny && !baseMerge)
-		return nullptr;
-	std::stable_sort(order.begin(), order.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-	moved.clear();
-	regroupJoins.clear();
-	u32 lastGroup = ~0u;
-	for (const auto& [g, u] : order)
-	{
-		for (u32 i = units[u].begin; i < units[u].end; i++)
+
+	std::vector<PolyParam>& list = ctx.global_param_tr;
+	const size_t before = list.size();
+	PolyParam *poly = nullptr;
+	const auto put = [&](const TranslucentStrip& s, bool join) {
+		const PolyParam& own = polys[s.poly];
+		u32 * const begin = ctx.idx.room(strips::indexSize(s.count));
+		u32 *out = begin;
+		bool twice = false;
+		if (join && poly->count != 0)
 		{
-			regroupJoins.push_back(g == lastGroup ? 1 : 0);
-			lastGroup = g;
-			moved.push_back(polys[i]);
+			*out++ = ~0u;
+			twice = own.isp.CullMode >= 2 && own.isp.CullMode != poly->isp.CullMode;
+			poly->solidDepth |= s.solidDepth;
+			poly->allSolid &= s.allSolid;
 		}
-	}
-	if (movedAny)
-		std::copy(moved.begin(), moved.end(), polys.begin() + first);
-	return regroupJoins.data();
+		else
+		{
+			// (one without an index is not drawn, and gives way)
+			if (list.size() == before || poly->count != 0)
+			{
+				list.emplace_back();
+				poly = &list.back();
+			}
+			fill(*poly, own, s, sorted);
+			poly->first = ctx.idx.size();
+			poly->count = 0;
+			poly->noVertices();
+		}
+		if (!s.suspect)
+		{
+			if (s.count != 0)
+			{
+				out = strips::indexWhole(out, s.first, s.count, twice);
+				poly->lowest = std::min(poly->lowest, s.first);
+				poly->highest = std::max(poly->highest, s.first + s.count - 1);
+			}
+		}
+		else
+		{
+			const u32 * const strip = out;
+			out = strips::indexStrip(out, ctx, s.first, s.count, true, own.isp.CullMode, twice);
+			poly->addVertices(strip, out);
+		}
+		poly->count += out - begin;
+		ctx.idx.setEnd(out);
+	};
+	if (!merge && !moved)
+		for (u32 k = 0; k < n; k++)
+			put(strips[order[k]], false);
+	else
+		for (int g = 0; g < groups; g++)
+			for (u32 k = groupFirst[g]; k != None; k = next[k])
+				put(strips[order[k]], k != groupFirst[g]);
+	if (list.size() != before && poly->count == 0)
+		list.pop_back();
 }
 
 //
 // Create the vertex index, eliminating invalid vertices and merging strips when possible.
-// Use primitive restart when merging strips. With joins (regroupTranslucent), merged where they say, not by adjacency.
+// Use primitive restart when merging strips.
 //
-void makePrimRestartIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx, const u8 *joins)
+// Returns the polygons' new end: those merged into another are taken out, if none come after them.
+//
+int makePrimRestartIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx)
 {
 	if (first >= (int)polys.size())
-		return;
+		return end;
 	PolyParam *last_poly = nullptr;
 	const PolyParam *end_poly = polys.data() + end;
 	for (PolyParam *poly = &polys[first]; poly != end_poly; poly++)
 	{
-		int first_index;
+		u32 * const begin = ctx.idx.room(strips::indexSize(poly->count));
+		u32 *out = begin;
 		bool dupe_next_vtx = false;
 		if (last_poly != nullptr
 				&& last_poly->count != 0
-				&& (joins != nullptr ? joins[poly - &polys[first]] != 0 : merge && poly->equivalentIgnoreCullingDirection(*last_poly)))
+				&& merge && poly->equivalentIgnoreCullingDirection(*last_poly))
 		{
-			ctx.idx.push_back(~0);
+			*out++ = ~0u;
 			dupe_next_vtx = poly->isp.CullMode >= 2 && poly->isp.CullMode != last_poly->isp.CullMode;
-			first_index = last_poly->first;
 			last_poly->solidDepth |= poly->solidDepth;
 			last_poly->allSolid &= poly->allSolid;
 		}
 		else
 		{
 			last_poly = poly;
-			first_index = ctx.idx.size();
+			poly->noVertices();
 		}
-		int last_good_vtx = -1;
-		for (u32 i = 0; i < poly->count; i++)
-		{
-			const Vertex& vtx = ctx.verts[poly->first + i];
-			if (!poly->isNaomi2() && is_vertex_inf(vtx))
-			{
-				bool odd = i & 1;
-				while (i < poly->count - 1)
-				{
-					odd = !odd;
-					const Vertex& next_vtx = ctx.verts[poly->first + i + 1];
-					if (!is_vertex_inf(next_vtx))
-					{
-						if (poly->count - (i + 1) < 3)
-							// skip remaining incomplete triangle
-							i = poly->count - 1;
-						else
-						{
-							if (last_good_vtx >= 0)
-								// reset the strip
-								ctx.idx.push_back(~0);
-							if (odd && poly->isp.CullMode >= 2)
-								// repeat next vertex to get culling right
-								dupe_next_vtx = true;
-						}
-						break;
-					}
-					i++;
-				}
-			}
-			else
-			{
-				last_good_vtx = poly->first + i;
-				if (dupe_next_vtx)
-				{
-					ctx.idx.push_back(last_good_vtx);
-					dupe_next_vtx = false;
-				}
-				ctx.idx.push_back(last_good_vtx);
-			}
-		}
+		const u32 * const strip = out;
+		out = strips::indexStrip(out, ctx, poly->first, poly->count, poly->suspect && !poly->isNaomi2(), poly->isp.CullMode, dupe_next_vtx);
+		last_poly->addVertices(strip, out);
 		if (last_poly == poly)
 		{
-			poly->first = first_index;
-			poly->count = ctx.idx.size() - first_index;
+			poly->first = ctx.idx.size();
+			poly->count = out - begin;
 		}
 		else
 		{
-			last_poly->count = ctx.idx.size() - last_poly->first;
+			last_poly->count += out - begin;
 			poly->count = 0;
 		}
+		ctx.idx.setEnd(out);
 	}
+	if (end != (int)polys.size())
+		return end;
+	polys.erase(std::remove_if(polys.begin() + first, polys.end(), [](const PolyParam& pp) { return pp.count == 0; }), polys.end());
+	return polys.size();
 }
 
 //
@@ -1029,12 +1186,12 @@ void makeIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, re
 		for (u32 i = 0; i < poly->count; i++)
 		{
 			const Vertex& vtx = ctx.verts[poly->first + i];
-			if (!poly->isNaomi2() && is_vertex_inf(vtx))
+			if (!poly->isNaomi2() && isInfinite(vtx))
 			{
 				while (i < poly->count - 1)
 				{
 					const Vertex& next_vtx = ctx.verts[poly->first + i + 1];
-					if (!is_vertex_inf(next_vtx))
+					if (!isInfinite(next_vtx))
 					{
 						// repeat last and next vertices to link strips
 						if (last_good_vtx >= 0)
@@ -1075,3 +1232,59 @@ void makeIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, re
 	}
 }
 
+// Deadcast: the translucent list of a pass, for the renderer: its strips (polys: their polygons) sorted if the pass says so,
+// grouped and indexed, at the end of the context's
+void buildTranslucent(rend_context& ctx, RenderPass& pass, const RenderPass& previousPass, const std::vector<PolyParam>& polys,
+		Storage<TranslucentStrip>& strips, bool primRestart)
+{
+	const bool perPixel = config::RendererType == RenderType::OpenGL_OIT
+			|| config::RendererType == RenderType::DirectX11_OIT
+			|| config::RendererType == RenderType::Vulkan_OIT;
+	const bool sorts = pass.autosort && !perPixel;
+	const bool merge = config::PerStripSorting || perPixel;
+	std::vector<PolyParam>& list = ctx.global_param_tr;
+	const u32 n = strips.size();
+	if (n == 0)
+	{
+		pass.tr_count = list.size();
+		return;
+	}
+	describe(polys);
+	order.clear();
+	u32 * const numbers = order.room(n);
+	for (u32 i = 0; i < n; i++)
+		numbers[i] = i;
+	order.setEnd(numbers + n);
+	const bool sorted = sorts && config::PerStripSorting && n > 1;
+	if (sorted)
+	{
+		sortStrips(strips, polys, ctx);
+		placeLargestPlane(strips, ctx);
+	}
+	if (sorts && config::PerStripSorting)
+		markSolid(strips, ctx);
+
+	const bool sortsTriangles = sorts && !config::PerStripSorting;
+	if (primRestart && !perPixel && !sortsTriangles && !config::NativeDepthInterpolation)
+	{
+		// (exact only while a polygon draws inside the screen box of its vertices, which native depth interpolation breaks)
+		groupStrips(ctx, polys, strips, merge, sorted);
+		pass.tr_count = list.size();
+		return;
+	}
+	// each strip a polygon
+	const int first = list.size();
+	for (u32 i = 0; i < n; i++)
+	{
+		const TranslucentStrip& s = strips[order[i]];
+		list.emplace_back();
+		fill(list.back(), polys[s.poly], s, sorted);
+	}
+	pass.tr_count = list.size();
+	if (sortsTriangles)
+		sortTriangles(ctx, pass, previousPass);
+	else if (primRestart)
+		pass.tr_count = makePrimRestartIndex(list, first, pass.tr_count, merge, ctx);
+	else
+		makeIndex(list, first, pass.tr_count, merge, ctx);
+}

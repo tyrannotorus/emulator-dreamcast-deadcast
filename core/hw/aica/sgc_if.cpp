@@ -1,3 +1,5 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-12-27: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+// Changes: Copyright 2026 tyrannotorus
 /*
 	This file is part of reicast.
 
@@ -57,7 +59,9 @@ static const u32 SendLevel[16] =
 	255, 14 << 3, 13 << 3, 12 << 3, 11 << 3, 10 << 3, 9 << 3, 8 << 3,
 	7 << 3, 6 << 3, 5 << 3, 4 << 3, 3 << 3, 2 << 3, 1 << 3, 0 << 3
 };
-static s32 tl_lut[256 + 768];	//xx.15 format. >=255 is muted
+// xx.15 format. >=255 is muted. As long as a channel's attenuations can add up to: the amplitude LFO, the envelope,
+// TL, a send level and the pan at 255 each.
+static s32 tl_lut[5 * 256];
 
 //in ms :)
 static const double AEG_Attack_Time[64] =
@@ -99,12 +103,6 @@ static constexpr s32 adpcm_qs[8] =
 {
 	0x0e6, 0x0e6, 0x0e6, 0x0e6, 0x133, 0x199, 0x200, 0x266,
 };
-//x.3 format
-static constexpr s32 adpcm_scale[8] =
-{
-	1, 3, 5, 7, 9, 11, 13, 15,
-};
-
 static const s32 qtable[32] = {
 	 2048,  1536,  1024,   512,
 	    0,  -256,  -512,  -768,
@@ -413,18 +411,57 @@ enum PCMSType
 
 */
 
-struct ChannelEx
+struct alignas(64) ChannelEx
 {
 	static ChannelEx Chans[64];
+	static u64 playing;	// a bit for each channel that is enabled
 
-	ChannelCommonData* ccd;
+	static constexpr u8 NotDecoded = 0xff;		// adpcm.nextNibble
+	static constexpr u32 NoCoefs = ~0u;		// FEG.coefValue
 
-	u32 SA;
-	u32 CA;
+	//
+	// What each sample reads of a playing channel comes first, in one cache line (two with ADPCM or a filter)
+	//
 	fp_22_10 step;
-	u32 update_rate;
-
+	u32 pitch;			// what step grows by: update_rate, with the pitch LFO on it
 	SampleType s0, s1;
+	u32 CA;
+	u32 plainEnd;		// where the end of the sound, its loop or its envelope first matters (UpdatePlainEnd)
+	u32 SA;
+	u32 lfoCounter;
+	u16 attLeft, attRight, attDsp;
+	u8 format;			// PCMSType
+	u8 alfo;
+	bool attenuated;	// by the envelope and the amplitude LFO
+	bool filtered;
+	s32 aegValue;
+	u32 aegRate;		// what it grows by in its state
+	u32 aegLimit;		// where the state may end (AegStep)
+	SampleType *dspOut;
+
+	struct
+	{
+		//used in adpcm decoding
+		s32 last_quant;
+		// the sample after this one is decoded already, as s1: from what, and the quantization after it
+		s32 nextQuant;
+		u8 nextNibble;
+		bool in_loop;
+		// Saved quantization and previous sample used in PCMS mode 2 (yamaha ADPCM)
+		s32 loopstart_quant;
+		SampleType loopstart_prev_sample;
+
+		void Reset(ChannelEx* ch)
+		{
+			last_quant = 127;
+			nextNibble = NotDecoded;
+			loopstart_quant = 0;
+			loopstart_prev_sample = 0;
+			in_loop = false;
+
+			ch->s0 = 0;
+		}
+	} adpcm;
 
 	struct
 	{
@@ -434,59 +471,13 @@ struct ChannelEx
 
 		u8 looped;
 	} loop;
-	
-	struct
-	{
-		//used in adpcm decoding
-		s32 last_quant;
-		// Saved quantization and previous sample used in PCMS mode 2 (yamaha ADPCM)
-		s32 loopstart_quant;
-		SampleType loopstart_prev_sample;
-		bool in_loop;
-
-		void Reset(ChannelEx* ch)
-		{
-			last_quant = 127;
-			loopstart_quant = 0;
-			loopstart_prev_sample = 0;
-			in_loop = false;
-
-			ch->s0 = 0;
-		}
-	} adpcm;
-
-	u32 noise_state;//for Noise generator
 
 	struct
 	{
-		u32 DLAtt;
-		u32 DRAtt;
-		u32 DSPAtt;
-		SampleType* DSPOut;
-	} VolMix;
-	
-	void (ChannelEx::*StepAEG)();
-	void (ChannelEx::*StepFEG)();
-	void (ChannelEx::*StepStream)();
-	void (ChannelEx::*StepStreamInitial)();
-	
-	struct
-	{
-		s32 val;
-		s32 GetValue() { return val >> EG_STEP_BITS;}
-		void SetValue(u32 aegb) { val = aegb << EG_STEP_BITS; }
+		// for this value, until UpdateFEG
+		u32 coefValue;
+		s64 a0, b1, b2;
 
-		EGState state = EG_Attack;
-
-		u32 AttackRate;
-		u32 Decay1Rate;
-		u32 Decay2Value;
-		u32 Decay2Rate;
-		u32 ReleaseRate;
-	} AEG;
-	
-	struct
-	{
 		u32 value;
 		u32 GetValue() { return value >> EG_STEP_BITS;}
 		void SetValue(u32 fegb) { value = fegb << EG_STEP_BITS; }
@@ -501,90 +492,55 @@ struct ChannelEx
 		u32 Decay1Rate;
 		u32 Decay2Rate;
 		u32 ReleaseRate;
-		bool active = false;
 	} FEG;
-	
-	struct Lfo
+
+	struct
 	{
-		u32 counter;
+		EGState state = EG_Attack;
+
+		u32 AttackRate;
+		u32 Decay1Rate;
+		u32 Decay2Value;
+		u32 Decay2Rate;
+		u32 ReleaseRate;
+	} AEG;
+	s32 AegLevel() const { return aegValue >> EG_STEP_BITS; }
+	void SetAegLevel(u32 level) { aegValue = level << EG_STEP_BITS; }
+
+	struct
+	{
 		u32 start_value;
 		u8 state;
-		u8 alfo;
 		u8 alfo_shft;
-		fp_22_10 plfo_step;
-		int *plfo_scale;
+		const int *plfo_scale;
 		LFOType alfoType;
 		LFOType plfoType;
-		void (Lfo::*alfo_calc)();
-		void (Lfo::*plfo_calc)();
-
-		template<LFOType Type>
-		void CalcAlfo();
-		template<LFOType Type>
-		void CalcPlfo();
-
-		void Step()
-		{
-			counter--;
-			if (counter == 0)
-			{
-				state++;
-				counter = start_value;
-				(this->*alfo_calc)();
-				(this->*plfo_calc)();
-			}
-			else
-			{
-				// Random a/plfo doesn't depend on freq (LFOF)
-				if (alfoType == LFOType::Random)
-					(this->*alfo_calc)();
-				if (plfoType == LFOType::Random)
-					(this->*plfo_calc)();
-			}
-		}
-		void Reset()
-		{
-			state = 0;
-			counter = start_value;
-			(this->*alfo_calc)();
-			(this->*plfo_calc)();
-		}
-		void SetStartValue(u32 nv) {
-			start_value = nv;
-		}
-
-		static void (Lfo::*ALFOWS_CALC[4])();
-		static void (Lfo::*PLFOWS_CALC[4])();
 	} lfo;
 
+	ChannelCommonData* ccd;
+	u32 update_rate;
+	u32 noise_state;//for Noise generator
 	bool enabled;	//set to false to 'freeze' the channel
 	bool quiet;
 	int ChannelNumber;
 
-	static void (ChannelEx::*STREAM_STEP_LUT[5][2][2])();
-	static void (ChannelEx::*STREAM_INITAL_STEP_LUT[5])();
-	static void (ChannelEx::*AEG_STEP_LUT[4])();
-	static void (ChannelEx::*FEG_STEP_LUT[4])();
-
+	void AegStep();
+	void FegStep();
+	void LfoStep();
+	void CalcAlfo();
+	void CalcPlfo();
+	void Advance(u32 count);
+	void DecodePlainADPCM(u32 count);
+	template<PCMSType PCMS>
+	void StreamStep(u32 count);
 	template<PCMSType PCMS, bool Last>
 	void StepDecodeSample(u32 CA);
-
-	template<PCMSType PCMS>
-	void StepDecodeSampleInitial() {
-		StepDecodeSample<PCMS, true>(0);
-	}
-	template<PCMSType PCMS, bool LPCTL, bool LPSLNK>
-	void StreamStep();
-
-	template<EGState state>
-	void AegStep();
-	template<EGState state>
-	void FegStep();
 
 	void Init(int cn, u8* ccd_raw)
 	{
 		ccd = (ChannelCommonData*)&ccd_raw[cn * 0x80];
 		ChannelNumber = cn;
+		lfo.plfo_scale = PLFO_Scales[0];
 		quiet = true;
 		for (u32 i = 0; i < 0x80; i += 2)
 			RegWrite(i, 2);
@@ -594,46 +550,46 @@ struct ChannelEx
 
 	void disable()
 	{
-		enabled = false;
+		SetEnabled(false);
 		SetAegState(EG_Release);
-		AEG.SetValue(0x3FF);
+		SetAegLevel(0x3FF);
 		CA = 0;
 	}
 
-	void enable()
-	{
-		enabled = true;
+	void enable() {
+		SetEnabled(true);
 	}
 
-	SampleType InterpolateSample()
+	void SetEnabled(bool on)
 	{
-		SampleType fp = step.fp;
-		SampleType rv = FPMul(s0, 1024 - fp, 10);
-		rv += FPMul(s1, fp, 10);
-
-		return rv;
+		enabled = on;
+		const u64 bit = 1ull << ChannelNumber;
+		playing = on ? playing | bit : playing & ~bit;
 	}
 
 	SampleType lowPassFilter(SampleType sample)
 	{
-		if (!FEG.active)
-			return sample;
 		constexpr u32 COEF_BITS = 30;
 		const u32 fv = FEG.GetValue();
 		const u32 exp = fv >> 9;
-		const u32 mant = (fv & 0x1FF) | 0x200;
-		u64 a0 = ((u64)mant << 30) >> ((15 - exp) * 2);
-		a0 *= (mant - 1) / 8;
-		a0 >>= (47 - COEF_BITS);
-		s64 f = ((s64)mant << exp) << (COEF_BITS - 25);
-		f += (s64)FEG.q * f / 4096;
-		const s64 b1 = 128ll * 1024 * (1 << (COEF_BITS - 16)) - (f + a0);
-		const s64 b2 = 64ll * 1024 * (1 << (COEF_BITS - 16)) - f;
+		if (fv != FEG.coefValue)
+		{
+			const u32 mant = (fv & 0x1FF) | 0x200;
+			u64 a0 = ((u64)mant << 30) >> ((15 - exp) * 2);
+			a0 *= (mant - 1) / 8;
+			a0 >>= (47 - COEF_BITS);
+			s64 f = ((s64)mant << exp) << (COEF_BITS - 25);
+			f += (s64)FEG.q * f / 4096;
+			FEG.a0 = a0;
+			FEG.b1 = 128ll * 1024 * (1 << (COEF_BITS - 16)) - (f + a0);
+			FEG.b2 = 64ll * 1024 * (1 << (COEF_BITS - 16)) - f;
+			FEG.coefValue = fv;
+		}
 		if (exp == 0)
 			// avoid residual signal
 			FEG.fractSave = 0;
 
-		const s64 mac = -a0 * sample + b1 * FEG.prev1 - b2 * FEG.prev2 - FEG.fractSave;	// 20+COEF_BITS bits
+		const s64 mac = -FEG.a0 * sample + FEG.b1 * FEG.prev1 - FEG.b2 * FEG.prev2 - FEG.fractSave;	// 20+COEF_BITS bits
 		sample = mac >> COEF_BITS;
 		FEG.fractSave = ((s64)sample << COEF_BITS) - mac;
 		FEG.prev2 = FEG.prev1;
@@ -642,45 +598,21 @@ struct ChannelEx
 		return sample;
 	}
 
-	bool Step(SampleType& oLeft, SampleType& oRight, SampleType& oDsp)
+	// A sample of a playing channel
+	void Step(SampleType& mixl, SampleType& mixr, bool dspEnabled)
 	{
-		if (!enabled) {
-			oLeft = oRight = oDsp = 0;
-			return false;
-		}
-
-		SampleType sample = InterpolateSample() << 4;
-		sample = lowPassFilter(sample);
-
+		const SampleType fp = step.fp;
+		SampleType sample = (FPMul(s0, 1024 - fp, 10) + FPMul(s1, fp, 10)) << 4;
+		if (filtered)
+			sample = lowPassFilter(sample);
 
 		//Volume & Mixer processing
 		//All attenuations are added together then applied and mixed :)
+		const s32 *logtable = tl_lut + (attenuated ? alfo + (aegValue >> (EG_STEP_BITS + 2)) : 0);
 
-		//offset is up to 511
-		//*Att is up to 511
-		//logtable handles up to 1024, anything >=255 is mute
-
-		u32 ofsatt;
-		if (ccd->VOFF == 1)
-		{
-			ofsatt = 0;
-		}
-		else
-		{
-			ofsatt = lfo.alfo + (AEG.GetValue() >> 2);
-			ofsatt = std::min(ofsatt, (u32)255); // make sure it never gets more 255 -- it can happen with some alfo/aeg combinations
-		}
-		u32 const max_att = ((16 << 4) - 1) - ofsatt;
-		
-		s32* logtable = ofsatt + tl_lut;
-
-		u32 dl = std::min(VolMix.DLAtt, max_att);
-		u32 dr = std::min(VolMix.DRAtt, max_att);
-		u32 ds = std::min(VolMix.DSPAtt, max_att);
-
-		oLeft = FPMul<s64>(sample, logtable[dl], 19);	// 16 bits
-		oRight = FPMul<s64>(sample, logtable[dr], 19);	// 16 bits
-		oDsp = FPMul<s64>(sample, logtable[ds], 15);	// 20 bits
+		SampleType oLeft = FPMul<s64>(sample, logtable[attLeft], 19);	// 16 bits
+		SampleType oRight = FPMul<s64>(sample, logtable[attRight], 19);	// 16 bits
+		const SampleType oDsp = FPMul<s64>(sample, logtable[attDsp], 15);	// 20 bits
 
 		clip_verify((s16)oLeft == oLeft);
 		clip_verify((s16)oRight == oRight);
@@ -689,47 +621,88 @@ struct ChannelEx
 		clip_verify((s64)sample * oRight >= 0);
 		clip_verify((s64)sample * oDsp >= 0);
 
-		(this->*StepAEG)();
-		if (enabled)
-		{
-			(this->*StepFEG)();
-			(this->*StepStream)();
-			lfo.Step();
-		}
-		return true;
-	}
-
-	void Step(SampleType& mixl, SampleType& mixr)
-	{
-		SampleType oLeft, oRight, oDsp;
-
-		Step(oLeft, oRight, oDsp);
-
-		*VolMix.DSPOut += oDsp;
-		if (oLeft + oRight == 0 && !config::DSPEnabled)
+		*dspOut += oDsp;
+		if (oLeft + oRight == 0 && !dspEnabled)
 			oLeft = oRight = oDsp >> 4;
-
 		mixl += oLeft;
 		mixr += oRight;
+
+		aegValue += aegRate;
+		if ((u32)aegValue >= aegLimit)
+		{
+			AegStep();
+			if (!enabled)
+				return;
+		}
+		if (filtered)
+			FegStep();
+
+		const u32 position = step.full + pitch;
+		step.full = position & 1023;
+		if (position > 1023)
+			Advance(position >> 10);
+
+		if (--lfoCounter == 0)
+			LfoStep();
 	}
 
 	static void StepAll(SampleType& mixl, SampleType& mixr)
 	{
-		for (ChannelEx& channel : Chans)
-			channel.Step(mixl, mixr);
+		const bool dspEnabled = config::DSPEnabled;
+		SampleType left = 0, right = 0;
+		for (u64 channels = playing; channels != 0; channels &= channels - 1)
+			Chans[__builtin_ctzll(channels)].Step(left, right, dspEnabled);
+		mixl += left;
+		mixr += right;
 	}
 
 	void SetAegState(EGState newstate)
 	{
-		StepAEG = AEG_STEP_LUT[newstate];
 		AEG.state = newstate;
 		if (newstate == EG_Release)
 			ccd->KYONB = 0;
+		UpdateAegStep();
+		UpdatePlainEnd();
+	}
+
+	void UpdateAegStep()
+	{
+		switch (AEG.state)
+		{
+		case EG_Attack:
+			// not at a constant rate: AegStep does all of it
+			aegRate = 0;
+			aegLimit = 0;
+			break;
+		case EG_Decay1:
+			aegRate = AEG.Decay1Rate;
+			aegLimit = AEG.Decay2Value << EG_STEP_BITS;
+			break;
+		case EG_Decay2:
+			aegRate = AEG.Decay2Rate;
+			aegLimit = 0x3FF << EG_STEP_BITS;
+			break;
+		case EG_Release:
+			aegRate = AEG.ReleaseRate;
+			aegLimit = 0x3FF << EG_STEP_BITS;
+			break;
+		}
+	}
+
+	u32 LoopEnd() const {
+		// ADPCM long stream needs 4-sample alignment for LEA
+		return format == ADPCM_STREAM ? loop.alignedLEA : loop.LEA;
+	}
+
+	// While both CA and the sample after it are below plainEnd, it only has to go on: else StreamStep
+	void UpdatePlainEnd()
+	{
+		const bool endsAttack = ccd->LPSLNK && AEG.state == EG_Attack;
+		plainEnd = endsAttack ? 0 : LoopEnd();
 	}
 
 	void SetFegState(EGState newstate)
 	{
-		StepFEG = FEG_STEP_LUT[newstate];
 		FEG.state = newstate;
 		if (newstate == EG_Attack)
 		{
@@ -749,7 +722,7 @@ struct ChannelEx
 
 		// reset AEG
 		SetAegState(EG_Attack);
-		AEG.SetValue(0x280);	// start value taken from HT
+		SetAegLevel(0x280);	// start value taken from HT
 
 		// reset FEG
 		SetFegState(EG_Attack);
@@ -761,7 +734,14 @@ struct ChannelEx
 		loop.looped = false;
 		adpcm.Reset(this);
 
-		(this->*StepStreamInitial)();
+		switch (format)
+		{
+		case PCM16: StepDecodeSample<PCM16, true>(0); break;
+		case PCM8: StepDecodeSample<PCM8, true>(0); break;
+		case ADPCM: StepDecodeSample<ADPCM, true>(0); break;
+		case ADPCM_STREAM: StepDecodeSample<ADPCM_STREAM, true>(0); break;
+		case NOISE: StepDecodeSample<NOISE, true>(0); break;
+		}
 		key_printf("[%d] KEY_ON %s @ %g Hz, loop %d - AEG AR %d DC1R %d DC2V %d DC2R %d RR %d - KRS %d OCT %d FNS %d - SA %x LSA %x LEA %x",
 				ChannelNumber, stream_names[ccd->PCMS], (44100.0 * update_rate) / 1024, ccd->LPCTL,
 				ccd->AR, ccd->D1R, ccd->DL << 5, ccd->D2R, ccd->RR,
@@ -781,12 +761,9 @@ struct ChannelEx
 	//PCMS,SSCTL,LPCTL,LPSLNK
 	void UpdateStreamStep()
 	{
-		PCMSType fmt = (PCMSType)ccd->PCMS;
-		if (ccd->SSCTL)
-			fmt = NOISE;
-
-		StepStream = STREAM_STEP_LUT[fmt][ccd->LPCTL][ccd->LPSLNK];
-		StepStreamInitial = STREAM_INITAL_STEP_LUT[fmt];
+		format = ccd->SSCTL ? NOISE : (PCMSType)ccd->PCMS;
+		adpcm.nextNibble = NotDecoded;
+		UpdatePlainEnd();
 	}
 	//SA,PCMS
 	void UpdateSA()
@@ -800,8 +777,8 @@ struct ChannelEx
 	{
 		loop.LSA = ccd->LSA;
 		loop.LEA = ccd->LEA;
-		// ADPCM long stream needs 4-sample alignment for LEA
 		loop.alignedLEA = (loop.LEA + 3) & ~3;
+		UpdatePlainEnd();
 	}
 
 	u32 EG_EffRate(u32 rate)
@@ -822,6 +799,7 @@ struct ChannelEx
 		AEG.Decay2Value = ccd->DL<<5;
 		AEG.Decay2Rate = AEG_DSR_SPS[EG_EffRate(ccd->D2R)];
 		AEG.ReleaseRate = AEG_DSR_SPS[EG_EffRate(ccd->RR)];
+		UpdateAegStep();
 	}
 	//OCT,FNS
 	void UpdatePitch()
@@ -835,6 +813,7 @@ struct ChannelEx
 			update_rate <<= oct;
 
 		this->update_rate = update_rate;
+		CalcPlfo();
 	}
 
 	//LFORE,LFOF,PLFOWS,PLFOS,ALFOWS,ALFOS
@@ -845,8 +824,8 @@ struct ChannelEx
 		if (lfo.alfoType == LFOType::Random && lfo.plfoType == LFOType::Random)
 		{
 			// Ignore LFOF if both are random
-			lfo.SetStartValue(1);
-			lfo.counter = 1;
+			lfo.start_value = 1;
+			lfoCounter = 1;
 		}
 		else
 		{
@@ -856,26 +835,22 @@ struct ChannelEx
 			int G = 128 >> S;
 			int L = (G - 1) << 2;
 			int O = L + G * (M + 1);
-			lfo.SetStartValue(O);
+			lfo.start_value = O;
 			if (!derivedState)
-				lfo.counter = O;
+				lfoCounter = O;
 		}
 
 		lfo.alfo_shft = 8 - ccd->ALFOS;
 
-		lfo.alfo_calc = lfo.ALFOWS_CALC[ccd->ALFOWS];
-		lfo.plfo_calc = lfo.PLFOWS_CALC[ccd->PLFOWS];
 		lfo.plfo_scale = PLFO_Scales[ccd->PLFOS];
 
 		if (ccd->LFORE && !derivedState)
 		{
-			lfo.Reset();
+			lfo.state = 0;
+			lfoCounter = lfo.start_value;
 		}
-		else
-		{
-			(lfo.*lfo.alfo_calc)();
-			(lfo.*lfo.plfo_calc)();
-		}
+		CalcAlfo();
+		CalcPlfo();
 		if (ccd->ALFOS != 0)
 			aeg_printf("[%d] ALFO LFOF %d wave %d scale %d", ChannelNumber, ccd->LFOF, ccd->ALFOWS, ccd->ALFOS);
 		if (ccd->PLFOS != 0)
@@ -885,11 +860,12 @@ struct ChannelEx
 	//ISEL
 	void UpdateDSPMIX()
 	{
-		VolMix.DSPOut = &dsp::state.MIXS[ccd->ISEL];
+		dspOut = &dsp::state.MIXS[ccd->ISEL];
 	}
 	//TL,DISDL,DIPAN,IMXL
 	void UpdateAtts()
 	{
+		attenuated = !ccd->VOFF;
 		u32 total_level = ccd->VOFF ? 0 : ccd->TL;
 		u32 attFull = total_level + SendLevel[ccd->DISDL];
 		u32 attPan = attFull + SendLevel[(~ccd->DIPAN) & 0xF];
@@ -897,26 +873,27 @@ struct ChannelEx
 		//0x1* -> R decreases
 		if (ccd->DIPAN & 0x10)
 		{
-			VolMix.DLAtt = attFull;
-			VolMix.DRAtt = attPan;
+			attLeft = attFull;
+			attRight = attPan;
 		}
 		else //0x0* -> L decreases
 		{
-			VolMix.DLAtt = attPan;
-			VolMix.DRAtt = attFull;
+			attLeft = attPan;
+			attRight = attFull;
 		}
 
-		VolMix.DSPAtt = total_level + SendLevel[ccd->IMXL];
+		attDsp = total_level + SendLevel[ccd->IMXL];
 	}
 
 	//Q,FLV0,FLV1,FLV2,FLV3,FLV4,FAR,FD1R,FD2R,FRR, LPOFF
 	void UpdateFEG()
 	{
-		FEG.active = ccd->LPOFF == 0
+		FEG.coefValue = NoCoefs;
+		filtered = ccd->LPOFF == 0
 				&& (ccd->FLV0 < 0x1ff8 || ccd->FLV1 < 0x1ff8
 						|| ccd->FLV2 < 0x1ff8 || ccd->FLV3 < 0x1ff8
 						|| ccd->FLV4 < 0x1ff8 || ccd->Q != 4);
-		if (!FEG.active)
+		if (!filtered)
 			return;
 		if (!quiet)
 			feg_printf("FEG active channel %d Q %d FLV: %04d %04d %04d %04d %04d AR %02d FD1R %02d FD2R %02d FRR %02d",
@@ -1031,24 +1008,15 @@ struct ChannelEx
 	}
 };
 
-void (ChannelEx::*ChannelEx::STREAM_STEP_LUT[5][2][2])();
-void (ChannelEx::*ChannelEx::STREAM_INITAL_STEP_LUT[5])();
-void (ChannelEx::*ChannelEx::AEG_STEP_LUT[4])();
-void (ChannelEx::*ChannelEx::FEG_STEP_LUT[4])();
-void (ChannelEx::Lfo::*ChannelEx::Lfo::ALFOWS_CALC[4])();
-void (ChannelEx::Lfo::*ChannelEx::Lfo::PLFOWS_CALC[4])();
-
-static SampleType DecodeADPCM(u32 sample, s32 prev, s32& quant)
+static inline SampleType DecodeADPCM(u32 sample, s32 prev, s32& quant)
 {
-	s32 sign = 1 - 2 * (sample / 8);
-
 	u32 data = sample & 7;
 
 	/*(1 - 2 * L4) * (L3 + L2/2 +L1/4 + 1/8) * quantized width (Dn) + decode value (Xn - 1) */
-	SampleType rv = (quant * adpcm_scale[data]) >> 3;
+	SampleType rv = (quant * (s32)(2 * data + 1)) >> 3;
 	if (rv > 0x7FFF)
 		rv = 0x7FFF;
-	rv = sign * rv + prev;
+	rv = (sample & 8) ? prev - rv : prev + rv;
 
 	quant = (quant * adpcm_qs[data]) >> 8;
 	quant = std::clamp(quant, 127, 24576);
@@ -1145,27 +1113,22 @@ void ChannelEx::StepDecodeSample(u32 CA)
 	this->s1 = s1;
 }
 
-template<PCMSType PCMS, bool LPCTL, bool LPSLNK>
-void ChannelEx::StreamStep()
+// CA goes on by so many samples, past the end of the sound or its loop, or of the attack linked to it
+template<PCMSType PCMS>
+void ChannelEx::StreamStep(u32 count)
 {
-	step.full += FPMul(update_rate, lfo.plfo_step.full, 10);
-	fp_22_10 sp = step;
-	step.ip = 0;
-
-	while (sp.ip > 0)
+	adpcm.nextNibble = NotDecoded;
+	while (count > 0)
 	{
-		sp.ip--;
+		count--;
 
 		u32 CA = this->CA + 1;
 		const u32 lea = PCMS == ADPCM_STREAM ? loop.alignedLEA : loop.LEA;
 
-		if constexpr (LPSLNK)
+		if (ccd->LPSLNK && AEG.state == EG_Attack && CA >= loop.LSA)
 		{
-			if (AEG.state == EG_Attack && CA >= loop.LSA)
-			{
-				step_printf("[%d]LPSLNK : Switching to EG_Decay1 %X", ChannelNumber, AEG.GetValue());
-				SetAegState(EG_Decay1);
-			}
+			step_printf("[%d]LPSLNK : Switching to EG_Decay1 %X", ChannelNumber, AegLevel());
+			SetAegState(EG_Decay1);
 		}
 
 		if (CA >= lea)
@@ -1184,7 +1147,7 @@ void ChannelEx::StreamStep()
 			else
 			{
 				loop.looped = 1;
-				if constexpr (!LPCTL)
+				if (!ccd->LPCTL)
 				{
 					CA = 0;
 					disable();
@@ -1192,7 +1155,7 @@ void ChannelEx::StreamStep()
 				else
 				{
 					CA = loop.LSA;
-					key_printf("[%d]LPCTL : Looping LSA %x LEA %x AEG %x", ChannelNumber, loop.LSA, loop.LEA, AEG.GetValue());
+					key_printf("[%d]LPCTL : Looping LSA %x LEA %x AEG %x", ChannelNumber, loop.LSA, loop.LEA, AegLevel());
 				}
 			}
 		}
@@ -1200,120 +1163,162 @@ void ChannelEx::StreamStep()
 		this->CA = CA;
 
 		//keep adpcm up to date
-		if (sp.ip == 0)
+		if (count == 0)
 			StepDecodeSample<PCMS, true>(CA);
 		else
 			StepDecodeSample<PCMS, false>(CA);
 	}
 }
 
-template<LFOType Type>
-void ChannelEx::Lfo::CalcAlfo()
+// The same with nothing in the way: neither these samples nor the one after them is the loop's start or past the end
+void ChannelEx::DecodePlainADPCM(u32 count)
 {
-	u32 rv;
-	switch(Type)
+	const u8 * const ram = &aica_ram[0];
+	const auto nibbleAt = [this, ram](u32 position) -> u32 {
+		return (ram[(SA + (position >> 1)) & ARAM_MASK] >> ((position & 1) * 4)) & 0xF;
+	};
+	SampleType sample = s0;
+	s32 quant = adpcm.last_quant;
+	u32 position = CA + 1;
+	const u32 nibble = nibbleAt(position);
+	if (nibble == adpcm.nextNibble)
 	{
-	case LFOType::Sawtooth:
-		rv = state;
-		break;
-
-	case LFOType::Square:
-		rv = state & 0x80 ? 255 : 0;
-		break;
-
-	case LFOType::Triangle:
-		rv = (state & 0x7f) ^ (state & 0x80 ? 0x7F : 0);
-		rv <<= 1;
-		break;
-
-	case LFOType::Random:
-		rv = (state * RAND_FACTOR + RAND_TERM) & 0xff;
-		break;
+		sample = s1;
+		quant = adpcm.nextQuant;
 	}
-	alfo = rv >> alfo_shft;
+	else
+		sample = DecodeADPCM(nibble, sample, quant);
+	while (--count > 0)
+		sample = DecodeADPCM(nibbleAt(++position), sample, quant);
+	CA = position;
+	s0 = sample;
+	adpcm.last_quant = quant;
+
+	const u32 next = nibbleAt(position + 1);
+	s1 = DecodeADPCM(next, sample, quant);
+	adpcm.nextNibble = next;
+	adpcm.nextQuant = quant;
 }
 
-template<LFOType Type>
-void ChannelEx::Lfo::CalcPlfo()
+inline void ChannelEx::Advance(u32 count)
 {
-	u32 rv;
-	switch(Type)
+	const u32 position = CA + count;
+	const bool plain = position + 1 < plainEnd;
+	switch (format)
 	{
-	case LFOType::Sawtooth:
-		rv = state;
+	case PCM16:
+		if (!plain)
+			return StreamStep<PCM16>(count);
+		CA = position;
+		s0 = readAicaRam<s16>(SA + position * 2);
+		s1 = readAicaRam<s16>(SA + position * 2 + 2);
 		break;
-
-	case LFOType::Square:
-		rv = state & 0x80 ? 0xff : 0;
+	case PCM8:
+		if (!plain)
+			return StreamStep<PCM8>(count);
+		CA = position;
+		s0 = readAicaRam<s8>(SA + position) << 8;
+		s1 = readAicaRam<s8>(SA + position + 1) << 8;
 		break;
-
-	case LFOType::Triangle:
-		rv = (state & 0x7f) ^ (state & 0x80 ? 0x7F : 0);
-		rv <<= 1;
+	case ADPCM:
+		if (!plain || loop.LSA - (CA + 1) <= count)
+			return StreamStep<ADPCM>(count);
+		DecodePlainADPCM(count);
 		break;
-
-	case LFOType::Random:
-		rv = (state * RAND_FACTOR + RAND_TERM) & 0xff;
+	case ADPCM_STREAM:
+		if (!plain || loop.LSA - (CA + 1) <= count)
+			return StreamStep<ADPCM_STREAM>(count);
+		DecodePlainADPCM(count);
+		break;
+	case NOISE:
+		StreamStep<NOISE>(count);
 		break;
 	}
-	plfo_step.full = plfo_scale[(u8)rv];
 }
 
-template<EGState state>
+static u8 LfoWave(LFOType type, u8 state)
+{
+	switch (type)
+	{
+	case LFOType::Sawtooth:
+		return state;
+	case LFOType::Square:
+		return state & 0x80 ? 255 : 0;
+	case LFOType::Triangle:
+		return ((state & 0x7f) ^ (state & 0x80 ? 0x7F : 0)) << 1;
+	case LFOType::Random:
+	default:
+		return state * RAND_FACTOR + RAND_TERM;
+	}
+}
+
+void ChannelEx::CalcAlfo() {
+	alfo = LfoWave(lfo.alfoType, lfo.state) >> lfo.alfo_shft;
+}
+
+void ChannelEx::CalcPlfo() {
+	pitch = FPMul(update_rate, (u32)lfo.plfo_scale[LfoWave(lfo.plfoType, lfo.state)], 10);
+}
+
+// (between these steps the waves stay: the random one is made from the state too)
+void ChannelEx::LfoStep()
+{
+	lfo.state++;
+	lfoCounter = lfo.start_value;
+	CalcAlfo();
+	CalcPlfo();
+}
+
+// The envelope has come to where its state may end, or is in the attack
 void ChannelEx::AegStep()
 {
-	switch(state)
+	switch (AEG.state)
 	{
 	case EG_Attack:
 		if (AEG.AttackRate != 0)
 		{
-			AEG.val -= (((u64)AEG.val << AEG_ATTACK_SHIFT) / AEG.AttackRate) + 1;
-			if (AEG.GetValue() <= 0)
+			aegValue -= (((u64)aegValue << AEG_ATTACK_SHIFT) / AEG.AttackRate) + 1;
+			if (AegLevel() <= 0)
 			{
 				if (!ccd->LPSLNK)
 				{
 					aeg_printf("[%d]AEG_step : Switching to EG_Decay1", ChannelNumber);
 					SetAegState(EG_Decay1);
 				}
-				AEG.SetValue(0);
+				SetAegLevel(0);
 			}
 		}
 		break;
 	case EG_Decay1:
-		AEG.val += AEG.Decay1Rate;
-		if ((u32)AEG.GetValue() >= AEG.Decay2Value)
+		if ((u32)AegLevel() >= AEG.Decay2Value)
 		{
 			aeg_printf("[%d]AEG_step : Switching to EG_Decay2", ChannelNumber);
 			SetAegState(EG_Decay2);
 		}
 		break;
 	case EG_Decay2:
-		AEG.val += AEG.Decay2Rate;
-		if (AEG.GetValue() >= 0x3FF)
+		if (AegLevel() >= 0x3FF)
 		{
 			aeg_printf("[%d]AEG_step : Switching to EG_Release", ChannelNumber);
-			AEG.SetValue(0x3FF);
+			SetAegLevel(0x3FF);
 			SetAegState(EG_Release);
 		}
 		break;
 	case EG_Release: //only on key_off
-		AEG.val += AEG.ReleaseRate;
-		if (AEG.GetValue() >= 0x3FF)
+		if (AegLevel() >= 0x3FF)
 		{
-			aeg_printf("[%d]AEG_step : EG_Release End @ %x", ChannelNumber, AEG.GetValue());
+			aeg_printf("[%d]AEG_step : EG_Release End @ %x", ChannelNumber, AegLevel());
 			disable();
 		}
 		break;
 	}
 }
-template<EGState state>
+
 void ChannelEx::FegStep()
 {
-	if (!FEG.active)
-		return;
 	u32 delta;
 	u32 target;
-	switch(state)
+	switch (FEG.state)
 	{
 	case EG_Attack:
 		delta = FEG.AttackRate;
@@ -1328,25 +1333,16 @@ void ChannelEx::FegStep()
 		target = ccd->FLV3;
 		break;
 	case EG_Release:
+	default:
 		delta = FEG.ReleaseRate;
 		target = ccd->FLV4;
 		break;
 	}
 	target <<= EG_STEP_BITS;
 	if (FEG.value < target)
-	{
-		u32 maxd = target - FEG.value;
-		if (delta > maxd)
-			delta = maxd;
-		FEG.value += delta;
-	}
+		FEG.value += std::min(delta, target - FEG.value);
 	else if (FEG.value > target)
-	{
-		u32 maxd = FEG.value - target;
-		if (delta > maxd)
-			delta = maxd;
-		FEG.value -= delta;
-	}
+		FEG.value -= std::min(delta, FEG.value - target);
 	else if (FEG.state < EG_Decay2)
 	{
 		feg_printf("[%d]FEG_step : Switching to next state: %d Freq %d", ChannelNumber, (int)FEG.state + 1, target >> EG_STEP_BITS);
@@ -1384,62 +1380,12 @@ static u32 CalcAttackEgSteps(float t)
 
 static void staticinitialise()
 {
-	ChannelEx::STREAM_STEP_LUT[PCM16][0][0] = &ChannelEx::StreamStep<PCM16, false, false>;
-	ChannelEx::STREAM_STEP_LUT[PCM8][0][0] = &ChannelEx::StreamStep<PCM8, false, false>;
-	ChannelEx::STREAM_STEP_LUT[ADPCM][0][0] = &ChannelEx::StreamStep<ADPCM, false, false>;
-	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][0][0] = &ChannelEx::StreamStep<ADPCM_STREAM, false, false>;
-	ChannelEx::STREAM_STEP_LUT[NOISE][0][0] = &ChannelEx::StreamStep<NOISE, false, false>;
-
-	ChannelEx::STREAM_STEP_LUT[PCM16][0][1] = &ChannelEx::StreamStep<PCM16, false, true>;
-	ChannelEx::STREAM_STEP_LUT[PCM8][0][1] = &ChannelEx::StreamStep<PCM8, false, true>;
-	ChannelEx::STREAM_STEP_LUT[ADPCM][0][1] = &ChannelEx::StreamStep<ADPCM, false, true>;
-	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][0][1] = &ChannelEx::StreamStep<ADPCM_STREAM, false, true>;
-	ChannelEx::STREAM_STEP_LUT[NOISE][0][1] = &ChannelEx::StreamStep<NOISE, false, true>;
-
-	ChannelEx::STREAM_STEP_LUT[PCM16][1][0] = &ChannelEx::StreamStep<PCM16, true, false>;
-	ChannelEx::STREAM_STEP_LUT[PCM8][1][0] = &ChannelEx::StreamStep<PCM8, true, false>;
-	ChannelEx::STREAM_STEP_LUT[ADPCM][1][0] = &ChannelEx::StreamStep<ADPCM, true, false>;
-	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][1][0] = &ChannelEx::StreamStep<ADPCM_STREAM, true, false>;
-	ChannelEx::STREAM_STEP_LUT[NOISE][1][0] = &ChannelEx::StreamStep<NOISE, true, false>;
-
-	ChannelEx::STREAM_STEP_LUT[PCM16][1][1] = &ChannelEx::StreamStep<PCM16, true, true>;
-	ChannelEx::STREAM_STEP_LUT[PCM8][1][1] = &ChannelEx::StreamStep<PCM8, true, true>;
-	ChannelEx::STREAM_STEP_LUT[ADPCM][1][1] = &ChannelEx::StreamStep<ADPCM, true, true>;
-	ChannelEx::STREAM_STEP_LUT[ADPCM_STREAM][1][1] = &ChannelEx::StreamStep<ADPCM_STREAM, true, true>;
-	ChannelEx::STREAM_STEP_LUT[NOISE][1][1] = &ChannelEx::StreamStep<NOISE, true, true>;
-
-	ChannelEx::STREAM_INITAL_STEP_LUT[PCM16] = &ChannelEx::StepDecodeSampleInitial<PCM16>;
-	ChannelEx::STREAM_INITAL_STEP_LUT[PCM8] = &ChannelEx::StepDecodeSampleInitial<PCM8>;
-	ChannelEx::STREAM_INITAL_STEP_LUT[ADPCM] = &ChannelEx::StepDecodeSampleInitial<ADPCM>;
-	ChannelEx::STREAM_INITAL_STEP_LUT[ADPCM_STREAM] = &ChannelEx::StepDecodeSampleInitial<ADPCM_STREAM>;
-	ChannelEx::STREAM_INITAL_STEP_LUT[NOISE] = &ChannelEx::StepDecodeSampleInitial<NOISE>;
-
-	ChannelEx::AEG_STEP_LUT[EG_Attack] = &ChannelEx::AegStep<EG_Attack>;
-	ChannelEx::AEG_STEP_LUT[EG_Decay1] = &ChannelEx::AegStep<EG_Decay1>;
-	ChannelEx::AEG_STEP_LUT[EG_Decay2] = &ChannelEx::AegStep<EG_Decay2>;
-	ChannelEx::AEG_STEP_LUT[EG_Release] = &ChannelEx::AegStep<EG_Release>;
-
-	ChannelEx::FEG_STEP_LUT[EG_Attack] = &ChannelEx::FegStep<EG_Attack>;
-	ChannelEx::FEG_STEP_LUT[EG_Decay1] = &ChannelEx::FegStep<EG_Decay1>;
-	ChannelEx::FEG_STEP_LUT[EG_Decay2] = &ChannelEx::FegStep<EG_Decay2>;
-	ChannelEx::FEG_STEP_LUT[EG_Release] = &ChannelEx::FegStep<EG_Release>;
-
-	ChannelEx::Lfo::ALFOWS_CALC[(int)LFOType::Sawtooth] = &ChannelEx::Lfo::CalcAlfo<LFOType::Sawtooth>;
-	ChannelEx::Lfo::ALFOWS_CALC[(int)LFOType::Square] = &ChannelEx::Lfo::CalcAlfo<LFOType::Square>;
-	ChannelEx::Lfo::ALFOWS_CALC[(int)LFOType::Triangle] = &ChannelEx::Lfo::CalcAlfo<LFOType::Triangle>;
-	ChannelEx::Lfo::ALFOWS_CALC[(int)LFOType::Random] = &ChannelEx::Lfo::CalcAlfo<LFOType::Random>;
-
-	ChannelEx::Lfo::PLFOWS_CALC[(int)LFOType::Sawtooth] = &ChannelEx::Lfo::CalcPlfo<LFOType::Sawtooth>;
-	ChannelEx::Lfo::PLFOWS_CALC[(int)LFOType::Square] = &ChannelEx::Lfo::CalcPlfo<LFOType::Square>;
-	ChannelEx::Lfo::PLFOWS_CALC[(int)LFOType::Triangle] = &ChannelEx::Lfo::CalcPlfo<LFOType::Triangle>;
-	ChannelEx::Lfo::PLFOWS_CALC[(int)LFOType::Random] = &ChannelEx::Lfo::CalcPlfo<LFOType::Random>;
-
 	for (std::size_t i = 1; i < std::size(volume_lut); i++)
 		volume_lut[i] = (s32)((1 << 15) / pow(2.0, (15 - i) / 2.0));
 
 	for (int i = 0; i < 256; i++)
 		tl_lut[i] = (s32)((1 << 15) / pow(2.0, i / 16.0));
-	//tl entries 256 to 1023 are 0
+	//tl entries from 256 on are 0
 
 	for (int i = 0; i < 64; i++)
 	{
@@ -1462,6 +1408,7 @@ static void staticinitialise()
 static OnLoad staticInit(staticinitialise);
 
 ChannelEx ChannelEx::Chans[64];
+u64 ChannelEx::playing;
 
 #define Chans ChannelEx::Chans
 
@@ -1515,7 +1462,7 @@ void ReadCommonReg(u32 reg,bool byte)
 			CommonData->LP = channel.loop.looped;
 			if (CommonData->AFSEL == 1)
 				WARN_LOG(AICA, "FEG monitor (AFSEL=1) not supported");
-			s32 aeg = channel.AEG.GetValue();
+			s32 aeg = channel.AegLevel();
 			if (aeg > 0x3BF)
 				CommonData->EG = 0x1FFF;
 			else
@@ -1574,8 +1521,11 @@ void AICA_Sample()
 	//Add CDDA / DSP effect(s)
 
 	//CDDA
-	VolumePan(EXTS0L, dsp_out_vol[16].EFSDL, dsp_out_vol[16].EFPAN, mixl, mixr);
-	VolumePan(EXTS0R, dsp_out_vol[17].EFSDL, dsp_out_vol[17].EFPAN, mixl, mixr);
+	if ((EXTS0L | EXTS0R) != 0)
+	{
+		VolumePan(EXTS0L, dsp_out_vol[16].EFSDL, dsp_out_vol[16].EFPAN, mixl, mixr);
+		VolumePan(EXTS0R, dsp_out_vol[17].EFSDL, dsp_out_vol[17].EFPAN, mixl, mixr);
+	}
 
 	DSPData->EXTS[0] = EXTS0L;
 	DSPData->EXTS[1] = EXTS0R;
@@ -1649,7 +1599,7 @@ void serialize(Serializer& ser)
 		ser << channel.adpcm.in_loop;
 		ser << channel.noise_state;
 
-		ser << channel.AEG.val;
+		ser << channel.aegValue;
 		ser << channel.AEG.state;
 		ser << channel.FEG.value;
 		ser << channel.FEG.state;
@@ -1657,7 +1607,7 @@ void serialize(Serializer& ser)
 		ser << channel.FEG.prev2;
 		ser << channel.FEG.fractSave;
 
-		ser << channel.lfo.counter;
+		ser << channel.lfoCounter;
 		ser << channel.lfo.state;
 		ser << channel.enabled;
 	}
@@ -1690,7 +1640,8 @@ void deserialize(Deserializer& deser)
 		channel.UpdateAtts();
 		channel.UpdateDSPMIX();
 
-		deser >> channel.AEG.val;
+		deser >> channel.aegValue;
+		channel.aegValue = std::clamp(channel.aegValue, 0, 0x3FF << EG_STEP_BITS);
 		deser >> channel.AEG.state;
 		channel.SetAegState(channel.AEG.state);
 		channel.UpdateAEG();
@@ -1711,10 +1662,11 @@ void deserialize(Deserializer& deser)
 		channel.UpdateFEG();
 		channel.UpdateStreamStep();
 
-		deser >> channel.lfo.counter;
+		deser >> channel.lfoCounter;
 		deser >> channel.lfo.state;
 		channel.UpdateLFO(true);
 		deser >> channel.enabled;
+		channel.SetEnabled(channel.enabled);
 		channel.quiet = false;
 	}
 	beep.deserialize(deser);

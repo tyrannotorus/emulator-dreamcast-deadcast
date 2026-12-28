@@ -1,3 +1,5 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-10-31: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+// Changes: Copyright 2026 tyrannotorus
 /*
 	Copyright 2020 flyinghead
 
@@ -21,11 +23,12 @@
 
 #if	HOST_CPU == CPU_ARM64 && FEAT_AREC != DYNAREC_NONE
 
-#include <sstream>
+#include <functional>
+#include <list>
 #include "arm7_rec.h"
+#include "arm_mem.h"
 #include <aarch64/macro-assembler-aarch64.h>
 using namespace vixl::aarch64;
-//#include <aarch32/disasm-aarch32.h>
 #include "rec-ARM64/arm64_unwind.h"
 #include "oslib/virtmem.h"
 
@@ -91,35 +94,74 @@ static MemOperand arm_reg_operand(Arm7Reg reg)
 
 class Arm7Compiler : public MacroAssembler
 {
-	bool logical_op_set_flags = false;
-	bool set_carry_bit = false;
-	bool set_flags = false;
 	AArch64ArmRegAlloc *regalloc = nullptr;
 
-	static const u32 N_FLAG = 1 << 31;
-	static const u32 Z_FLAG = 1 << 30;
 	static const u32 C_FLAG = 1 << 29;
 	static const u32 V_FLAG = 1 << 28;
 
-	Label *startConditional(ArmOp::Condition cc)
-	{
-		if (cc == ArmOp::AL)
-			return nullptr;
-		Label *label = new Label();
-		verify(cc <= ArmOp::LE);
-		Condition condition = (Condition)((u32)cc ^ 1);
-		B(label, condition);
+	// Deadcast: how much of the ARM7's flags NZCV holds. arm_Reg has them all, unless NZCV does and they changed since.
+	enum class Flags { None, NZ, All };
+	Flags flags = Flags::None;
+	bool flagsChanged = false;
+	bool carryOut = false;	// getOperand's
 
-		return label;
+	void loadFlags(Flags needed)
+	{
+		if (flags >= needed)
+			return;
+		Ldr(w0, arm_reg_operand(RN_PSR_FLAGS));
+		Msr(NZCV, x0);
+		flags = Flags::All;
 	}
 
-	void endConditional(Label *label)
+	void saveFlags()
 	{
-		if (label != nullptr)
+		if (!flagsChanged)
+			return;
+		Mrs(x0, NZCV);
+		Str(w0, arm_reg_operand(RN_PSR_FLAGS));
+		flagsChanged = false;
+	}
+
+	static Flags flagsOf(ArmOp::Condition cc)
+	{
+		switch (cc)
 		{
-			Bind(label);
-			delete label;
+		case ArmOp::AL:
+			return Flags::None;
+		case ArmOp::EQ: case ArmOp::NE: case ArmOp::MI: case ArmOp::PL:
+			return Flags::NZ;
+		default:
+			return Flags::All;
 		}
+	}
+
+	static bool readsCarry(const ArmOp& op)
+	{
+		if (op.op_type == ArmOp::ADC || op.op_type == ArmOp::SBC || op.op_type == ArmOp::RSC)
+			return true;
+		for (const ArmOp::Operand& arg : op.arg)
+			if (!arg.isNone() && arg.shift_imm && arg.shift_type == ArmOp::RRX && arg.shift_value == 0)
+				return true;
+		return false;
+	}
+
+	// whether it leaves V alone, and C unless its operand is shifted
+	static bool setsOnlyNZ(const ArmOp& op) {
+		return op.isLogicalOp() || op.op_type == ArmOp::MUL || op.op_type == ArmOp::MLA;
+	}
+
+	static Condition unless(ArmOp::Condition cc)
+	{
+		verify(cc <= ArmOp::LE);
+		return (Condition)((u32)cc ^ 1);
+	}
+
+	void jump(const void *target)
+	{
+		Label label;
+		BindToOffset(&label, (uintptr_t)target - GetBuffer()->GetStartAddress<uintptr_t>());
+		B(&label);
 	}
 
 	void call(void *loc)
@@ -138,379 +180,512 @@ class Arm7Compiler : public MacroAssembler
 		}
 	}
 
-	Operand getOperand(const ArmOp::Operand& arg, const Register& scratch_reg)
+	// Deadcast: a call within a block: arm_Reg has the flags meanwhile, and NZCV again after it. Uses w1 and w3.
+	template<typename Call>
+	void keepingFlags(Flags held, const Call& emitCall)
 	{
-		Register rm;
+		if (held == Flags::All)
+		{
+			Mrs(x3, NZCV);
+			Str(w3, arm_reg_operand(RN_PSR_FLAGS));
+		}
+		emitCall();
+		if (held != Flags::None)
+		{
+			Ldr(w1, arm_reg_operand(RN_PSR_FLAGS));
+			Msr(NZCV, x1);
+		}
+	}
+
+	// Deadcast: accesses to anything but the sound RAM, out of line
+	struct FarAccess
+	{
+		Label entry, back;
+		Flags flags;
+		std::function<void()> emitCall;
+	};
+	std::list<FarAccess> farAccesses;
+
+	FarAccess& farAccess(std::function<void()> emitCall)
+	{
+		FarAccess& far = farAccesses.emplace_back();
+		far.flags = flags;
+		far.emitCall = std::move(emitCall);
+		return far;
+	}
+
+	void emitFarAccesses()
+	{
+		for (FarAccess& far : farAccesses)
+		{
+			Bind(&far.entry);
+			keepingFlags(far.flags, far.emitCall);
+			B(&far.back);
+		}
+		farAccesses.clear();
+	}
+
+	Register toRegister(const ArmOp::Operand& arg, const Register& scratch)
+	{
+		if (arg.isReg())
+			return regalloc->map(arg.getReg().armreg);
+		Mov(scratch, arg.getImmediate());
+		return scratch;
+	}
+
+	// Deadcast: leaves NZCV alone. Uses w0 and w13. wantCarry: the shifter's carry goes to w14, and carryOut tells so,
+	// unless it is C as it was
+	Operand getOperand(const ArmOp::Operand& arg, const Register& scratch, bool wantCarry = false)
+	{
 		if (arg.isNone())
 			return Operand(0);
-		else if (arg.isImmediate())
-		{
-			if (!arg.isShifted())
-				return Operand(arg.getImmediate());
+		if (arg.isImmediate() && !arg.isShifted())
+			return Operand(arg.getImmediate());
+		const Register rm = toRegister(arg, scratch);
 
-			Mov(scratch_reg, arg.getImmediate());
-			rm = scratch_reg;
-		}
-		else if (arg.isReg())
-		{
-			rm = regalloc->map(arg.getReg().armreg);
-		}
-		Operand rv = Operand(0);
 		if (!arg.shift_imm)
 		{
-			// Shift by register
-			const Register& shift_reg = regalloc->map(arg.shift_reg.armreg);
-
+			// Shift by register: its low byte
+			const Register& amount = regalloc->map(arg.shift_reg.armreg);
 			switch (arg.shift_type)
 			{
 			case ArmOp::LSL:
 			case ArmOp::LSR:
-				verify(!scratch_reg.Is(w0));
-				Mrs(x0, NZCV);
-				Cmp(shift_reg, 32);
+				Ubfx(w0, amount, 5, 3);
 				if (arg.shift_type == ArmOp::LSL)
-					Lsl(scratch_reg, rm, shift_reg);
+					Lsl(scratch, rm, amount);
 				else
-					Lsr(scratch_reg, rm, shift_reg);
-				Csel(scratch_reg, 0, scratch_reg, ge);			// LSL and LSR by 32 or more gives 0
-				Msr(NZCV, x0);
+					Lsr(scratch, rm, amount);
+				Sub(x0, x0, 1);
+				And(scratch.X(), scratch.X(), Operand(x0, ASR, 63));	// 32 or more gives 0
 				break;
 			case ArmOp::ASR:
-				verify(!scratch_reg.Is(w0));
-				Mrs(x0, NZCV);
-				Cmp(shift_reg, 32);
-				Sbfx(w13, rm, 31, 1);
-				Asr(scratch_reg, rm, shift_reg);
-				Csel(scratch_reg, w13, scratch_reg, ge);		// ASR by 32 or more gives 0 or -1 depending on operand sign
-				Msr(NZCV, x0);
+				Ubfx(w0, amount, 5, 3);
+				Neg(w0, w0);
+				Orr(w0, amount, Operand(w0, ASR, 31));					// 32 or more is as 31
+				Asr(scratch, rm, w0);
 				break;
 			case ArmOp::ROR:
-				Ror(scratch_reg, rm, shift_reg);
+				Ror(scratch, rm, amount);
 				break;
 			default:
 				die("Invalid shift");
 				break;
 			}
-			rv = Operand(scratch_reg);
+			return Operand(scratch);
 		}
-		else
-		{
-			// Shift by immediate
-			if (arg.shift_type != ArmOp::ROR && arg.shift_value != 0 && !logical_op_set_flags)
-			{
-				rv = Operand(rm, (Shift)arg.shift_type, arg.shift_value);
-			}
-			else if (arg.shift_value == 0)
-			{
-				if (arg.shift_type == ArmOp::LSL)
-				{
-					rv = Operand(rm);		// LSL 0 is a no-op
-				}
-				else
-				{
-					// Shift by 32
-					if (logical_op_set_flags)
-						set_carry_bit = true;
-					if (arg.shift_type == ArmOp::LSR)
-					{
-						if (logical_op_set_flags)
-							Ubfx(w14, rm, 31, 1);				// w14 = rm[31]
-						Mov(scratch_reg, 0);					// scratch = 0
-					}
-					else if (arg.shift_type == ArmOp::ASR)
-					{
-						if (logical_op_set_flags)
-							Ubfx(w14, rm, 31, 1);				// w14 = rm[31]
-						Sbfx(scratch_reg, rm, 31, 1);			// scratch = rm < 0 ? -1 : 0
-					}
-					else if (arg.shift_type == ArmOp::ROR)
-					{
-						// RRX
-						Cset(w14, cs);							// w14 = C
-						if (logical_op_set_flags)
-							Mov(w13, rm);						// save rm in case rm = scratch_reg
-						Mov(scratch_reg, Operand(rm, LSR, 1));	// scratch = rm >> 1
-						Bfi(scratch_reg, w14, 31, 1);			// scratch[31] = C
-						if (logical_op_set_flags)
-							Ubfx(w14, w13, 0, 1);				// w14 = rm[0] (new C)
-					}
-					else
-						die("Invalid shift");
-					rv = Operand(scratch_reg);
-				}
-			}
-			else
-			{
-				// Carry must be preserved or Ror shift
-				if (logical_op_set_flags)
-					set_carry_bit = true;
-				if (arg.shift_type == ArmOp::LSL)
-				{
-					Ubfx(w14, rm, 32 - arg.shift_value, 1);		// w14 = rm[lsb]
-					Lsl(scratch_reg, rm, arg.shift_value);		// scratch <<= shift
-				}
-				else
-				{
-					if (logical_op_set_flags)
-						Ubfx(w14, rm, arg.shift_value - 1, 1);	// w14 = rm[msb]
 
-					if (arg.shift_type == ArmOp::LSR)
-						Lsr(scratch_reg, rm, arg.shift_value);	// scratch >>= shift
-					else if (arg.shift_type == ArmOp::ASR)
-						Asr(scratch_reg, rm, arg.shift_value);
-					else if (arg.shift_type == ArmOp::ROR)
-						Ror(scratch_reg, rm, arg.shift_value);
-					else
-						die("Invalid shift");
-				}
-				rv = Operand(scratch_reg);
-			}
+		const u32 amount = arg.shift_value;
+		if (arg.shift_type == ArmOp::LSL && amount == 0)
+			return Operand(rm);
+		if (wantCarry)
+			carryOut = true;
+		if (amount != 0)
+		{
+			if (wantCarry)
+				Ubfx(w14, rm, arg.shift_type == ArmOp::LSL ? 32 - amount : amount - 1, 1);
+			if (arg.shift_type != ArmOp::ROR)
+				return Operand(rm, (Shift)arg.shift_type, amount);
+			Ror(scratch, rm, amount);
+			return Operand(scratch);
 		}
-		return rv;
-	}
-
-	const Register getRegister(const Register& scratch_reg, const Operand& op)
-	{
-		if (op.IsImmediate())
+		switch (arg.shift_type)
 		{
-			Mov(scratch_reg, op.GetImmediate());
-			return scratch_reg;
-		}
-		else if (op.IsPlainRegister())
-			return op.GetRegister();
-
-		switch (op.GetShift())
-		{
-		case LSL:
-			Lsl(scratch_reg, op.GetRegister(), op.GetShiftAmount());
-			break;
-		case LSR:
-			Lsr(scratch_reg, op.GetRegister(), op.GetShiftAmount());
-			break;
-		case ASR:
-			Asr(scratch_reg, op.GetRegister(), op.GetShiftAmount());
-			break;
-		case ROR:
-			Ror(scratch_reg, op.GetRegister(), op.GetShiftAmount());
-			break;
+		case ArmOp::LSR:	// by 32
+			if (wantCarry)
+				Lsr(w14, rm, 31);
+			Mov(scratch, 0);
+			return Operand(scratch);
+		case ArmOp::ASR:	// by 32
+			if (wantCarry)
+				Lsr(w14, rm, 31);
+			return Operand(rm, ASR, 31);
+		case ArmOp::RRX:
+			Cset(w13, cs);
+			if (wantCarry)
+				And(w14, rm, 1);
+			Extr(scratch, w13, rm, 1);
+			return Operand(scratch);
 		default:
 			die("Invalid shift");
-			break;
+			return Operand(0);
 		}
-		return scratch_reg;
 	}
 
-	void loadFlags()
+	// Deadcast: N and Z are set by emitOp, which leaves C and V clear; those are as they were, but for C if carry is not
+	// negative (its value) or carryOut is set
+	template<typename EmitOp>
+	void settingOnlyNZ(int carry, const EmitOp& emitOp)
 	{
-		//Load flags
-		Ldr(w0, arm_reg_operand(RN_PSR_FLAGS));
-		//move them to flags register
-		Msr(NZCV, x0);
-	}
-
-	void storeFlags()
-	{
-		if (!set_flags)
-			return;
-
-		//get results from flags register
+		if (flagsChanged)
+			Mrs(x0, NZCV);
+		else
+			Ldr(w0, arm_reg_operand(RN_PSR_FLAGS));
+		emitOp();
 		Mrs(x1, NZCV);
-		//Store flags
+		if (carry < 0 && carryOut)
+			Bfi(w0, w14, 29, 1);
+		And(w0, w0, carry < 0 ? C_FLAG | V_FLAG : V_FLAG);
+		Orr(w1, w1, w0);
+		if (carry > 0)
+			Orr(w1, w1, C_FLAG);
 		Str(w1, arm_reg_operand(RN_PSR_FLAGS));
+		flags = Flags::NZ;
+		flagsChanged = false;
 	}
 
 	void emitDataProcOp(const ArmOp& op)
 	{
-		Operand arg0 = getOperand(op.arg[0], w1);
+		const bool set = op.flags & ArmOp::OP_SETS_FLAGS;
+		const bool logical = op.isLogicalOp();
+		const bool unary = op.op_type == ArmOp::MOV || op.op_type == ArmOp::MVN;
+		const ArmOp::Operand& last = op.arg[unary ? 0 : 1];
+
 		Register rn;
-		Operand op2 = Operand(0);
-		if (op.op_type != ArmOp::MOV && op.op_type != ArmOp::MVN)
-		{
-			rn = getRegister(w1, arg0);
-			if (!rn.Is(w1))
-			{
-				Mov(w1, rn);
-				rn = w1;
-			}
-			op2 = getOperand(op.arg[1], w2);
-		}
-		else
-			op2 = arg0;
-		WRegister rd;
+		if (!unary)
+			rn = toRegister(op.arg[0], w1);
+		carryOut = false;
+		const Operand op2 = getOperand(last, w2, logical && set);
+		Register rd = wzr;
 		if (op.rd.isReg())
 			rd = regalloc->map(op.rd.getReg().armreg);
+		// a reversed subtraction's
+		const auto op2Register = [&]() -> Register {
+			if (op2.IsPlainRegister())
+				return op2.GetRegister();
+			if (op2.IsImmediate() && op2.GetImmediate() == 0)
+				return wzr;
+			Mov(w2, op2);
+			return w2;
+		};
 
-		if (logical_op_set_flags)
+		if (logical && set)
 		{
 			// When an Operand2 constant is used with the instructions MOVS, MVNS, ANDS, ORRS, ORNS, EORS, BICS, TEQ or TST,
 			// the carry flag is updated to bit[31] of the constant,
 			// if the constant is greater than 255 and can be produced by shifting an 8-bit value.
-			if (op.arg[0].isImmediate() && op.arg[0].getImmediate() > 255)
-			{
-				set_carry_bit = true;
-				Mov(w14, (op.arg[0].getImmediate() & 0x80000000) >> 31);
-			}
-			else if (op.arg[1].isImmediate() && op.arg[1].getImmediate() > 255)
-			{
-				set_carry_bit = true;
-				Mov(w14, (op.arg[1].getImmediate() & 0x80000000) >> 31);
-			}
-			else if (!set_carry_bit)
-			{
-				// Logical ops should only affect the carry bit based on the op2 shift
-				// Here we're not shifting so the carry bit should be preserved
-				set_carry_bit = true;
-				Cset(w14, cs);
-			}
+			const int carry = op2.IsImmediate() && (u32)op2.GetImmediate() > 255 ? (u32)op2.GetImmediate() >> 31 : -1;
+			settingOnlyNZ(carry, [&]() {
+				switch (op.op_type)
+				{
+				case ArmOp::AND:
+				case ArmOp::TST:
+					Ands(rd, rn, op2);
+					break;
+				case ArmOp::BIC:
+					Bics(rd, rn, op2);
+					break;
+				case ArmOp::EOR:
+					Eor(rd, rn, op2);
+					Tst(rd, rd);
+					break;
+				case ArmOp::TEQ:
+					Eor(w2, rn, op2);
+					Tst(w2, w2);
+					break;
+				case ArmOp::ORR:
+					Orr(rd, rn, op2);
+					Tst(rd, rd);
+					break;
+				case ArmOp::MOV:
+					if (op2.IsImmediate())
+					{
+						Mov(rd, op2);
+						Tst(rd, rd);
+					}
+					else
+						Adds(rd, wzr, op2);
+					break;
+				case ArmOp::MVN:
+					Mvn(rd, op2);
+					Tst(rd, rd);
+					break;
+				default:
+					die("invalid op");
+					break;
+				}
+			});
+			return;
 		}
 
 		switch (op.op_type)
 		{
-		case ArmOp::AND:		// AND
-			if (set_flags)
-				Ands(rd, rn, op2);
-			else
-				And(rd, rn, op2);
+		case ArmOp::AND:
+			And(rd, rn, op2);
 			break;
-		case 1:		// EOR
+		case ArmOp::EOR:
 			Eor(rd, rn, op2);
-			if (set_flags)
-				Tst(rd, rd);
 			break;
-		case 2:		// SUB
-			if (set_flags)
+		case ArmOp::ORR:
+			Orr(rd, rn, op2);
+			break;
+		case ArmOp::BIC:
+			Bic(rd, rn, op2);
+			break;
+		case ArmOp::MOV:
+			Mov(rd, op2);
+			break;
+		case ArmOp::MVN:
+			Mvn(rd, op2);
+			break;
+		case ArmOp::SUB:
+			if (set)
 				Subs(rd, rn, op2);
 			else
 				Sub(rd, rn, op2);
 			break;
-		case 3:		// RSB
-			Neg(w0, rn);
-			if (set_flags)
-				Adds(rd, w0, op2);
+		case ArmOp::RSB:
+			if (set)
+				Subs(rd, op2Register(), rn);
 			else
-				Add(rd, w0, op2);
+				Sub(rd, op2Register(), rn);
 			break;
-		case 4:		// ADD
-			if (set_flags)
+		case ArmOp::ADD:
+			if (set)
 				Adds(rd, rn, op2);
 			else
 				Add(rd, rn, op2);
 			break;
-		case 12:	// ORR
-			Orr(rd, rn, op2);
-			if (set_flags)
-				Tst(rd, rd);
-			break;
-		case 14:	// BIC
-			if (set_flags)
-				Bics(rd, rn, op2);
-			else
-				Bic(rd, rn, op2);
-			break;
-		case 5:		// ADC
-			if (set_flags)
+		case ArmOp::ADC:
+			if (set)
 				Adcs(rd, rn, op2);
 			else
 				Adc(rd, rn, op2);
 			break;
-		case 6:		// SBC
-			if (set_flags)
+		case ArmOp::SBC:
+			if (set)
 				Sbcs(rd, rn, op2);
 			else
 				Sbc(rd, rn, op2);
 			break;
-		case 7:		// RSC
-			Ngc(w0, rn);
-			if (set_flags)
-				Adds(rd, w0, op2);
+		case ArmOp::RSC:
+			if (set)
+				Sbcs(rd, op2Register(), rn);
 			else
-				Add(rd, w0, op2);
+				Sbc(rd, op2Register(), rn);
 			break;
-		case 8:		// TST
-			Tst(rn, op2);
-			break;
-		case 9:		// TEQ
-			Eor(w0, rn, op2);
-			Tst(w0, w0);
-			break;
-		case 10:	// CMP
+		case ArmOp::CMP:
 			Cmp(rn, op2);
 			break;
-		case 11:	// CMN
+		case ArmOp::CMN:
 			Cmn(rn, op2);
-			break;
-		case 13:	// MOV
-			Mov(rd, op2);
-			if (set_flags)
-				Tst(rd, rd);
-			break;
-		case 15:	// MVN
-			Mvn(rd, op2);
-			if (set_flags)
-				Tst(rd, rd);
 			break;
 		default:
 			die("invalid op");
 			break;
 		}
-		if (set_carry_bit || logical_op_set_flags)
+		if (set)
 		{
-			Mrs(x0, NZCV);
-			if (set_carry_bit)
-				Bfi(x0, x14, 29, 1);		// C is bit 29 in NZCV
-			if (logical_op_set_flags)
-			{
-				// ARMv7 logical ops (AND, EOR, ORR, BIC, MOV, MVN, TST, TEQ) leave V alone.
-				// The AArch64 flag-setting equivalents (ANDS, BICS, TST) clear it, so put
-				// back the V the op started with. loadFlags() ran before the op, so the
-				// saved PSR still holds it.
-				Ldr(w3, arm_reg_operand(RN_PSR_FLAGS));
-				Ubfx(w3, w3, 28, 1);		// w3 = V
-				Bfi(x0, x3, 28, 1);			// V is bit 28 in NZCV
-			}
-			Msr(NZCV, x0);
+			flags = Flags::All;
+			flagsChanged = true;
 		}
+	}
+
+	// Deadcast: more cycles spent than the block's own
+	void spendCycles(u32 cycles)
+	{
+		Ldr(w0, arm_reg_operand(CYCL_CNT));
+		Sub(w0, w0, cycles);
+		Str(w0, arm_reg_operand(CYCL_CNT));
+	}
+
+	void emitMultiply(const ArmOp& op)
+	{
+		const bool accumulate = op.op_type == ArmOp::MLA;
+		const Register rm = regalloc->map(op.arg[0].getReg().armreg);
+		const Register rs = regalloc->map(op.arg[1].getReg().armreg);
+		const Register rd = regalloc->map(op.rd.getReg().armreg);
+
+		// a cycle more for each byte of rs past the first, but sign bits
+		Eor(w1, rs, Operand(rs, ASR, 31));
+		Orr(w1, w1, 1);
+		Ldr(w0, arm_reg_operand(CYCL_CNT));
+		Clz(w1, w1);
+		Sub(w0, w0, accumulate ? 12 : 11);
+		Add(w0, w0, Operand(w1, LSR, 3));
+		Str(w0, arm_reg_operand(CYCL_CNT));
+
+		const auto multiply = [&]() {
+			if (accumulate)
+				Madd(rd, rm, rs, regalloc->map(op.arg[2].getReg().armreg));
+			else
+				Mul(rd, rm, rs);
+		};
+		if (op.flags & ArmOp::OP_SETS_FLAGS)
+		{
+			carryOut = false;
+			settingOnlyNZ(-1, [&]() {
+				multiply();
+				Tst(rd, rd);
+			});
+		}
+		else
+			multiply();
 	}
 
 	void emitMemOp(const ArmOp& op)
 	{
-		Operand arg0 = getOperand(op.arg[0], w2);
-		Register addr_reg = getRegister(w2, arg0);
-		if (!w2.Is(addr_reg))
-			Mov(w2, addr_reg);
-		if (op.pre_index)
+		const bool load = op.op_type == ArmOp::LDR;
+		void * const handler = recompiler::getMemOp(load, op.byte_xfer);
+		const u32 mask = ARAM_MASK & (op.byte_xfer ? ~0 : ~3);
+		// a netplay session's stores are journaled (arm_mem.h)
+		const bool direct = load || !aramJournal;
+
+		const ArmOp::Operand& offset = op.arg[1];
+		const bool hasOffset = op.pre_index && !offset.isNone() && !(offset.isImmediate() && offset.getImmediate() == 0);
+		if (op.arg[0].isImmediate() && !hasOffset)
 		{
-			const ArmOp::Operand& offset = op.arg[1];
-			Operand arg1 = getOperand(offset, w1);
-			if (!arg1.IsImmediate())
-			{
-				Register offset_reg = getRegister(w1, arg1);
-				if (op.add_offset)
-					Add(w2, w2, offset_reg);
-				else
-					Sub(w2, w2, offset_reg);
-			}
-			else if (offset.isImmediate() && offset.getImmediate() != 0)
-			{
-				if (op.add_offset)
-					Add(w2, w2, offset.getImmediate());
-				else
-					Sub(w2, w2, offset.getImmediate());
-			}
-		}
-		Mov(w0, w2);
-		if (op.op_type == ArmOp::STR)
-		{
-			if (op.arg[2].isImmediate())
-				Mov(w1, op.arg[2].getImmediate());
+			const u32 address = op.arg[0].getImmediate();
+			const Register data = toRegister(load ? op.rd : op.arg[2], w1);
+			const MemOperand ram(x29, address & mask);
+			if (!direct || (address & 0x800000) != 0)
+				keepingFlags(flags, [&]() {
+					if (!load)
+						Mov(w1, data);
+					Mov(w0, address);
+					call(handler);
+					if (load)
+						Mov(data, w0);
+				});
+			else if (!load && op.byte_xfer)
+				Strb(data, ram);
+			else if (!load)
+				Str(data, ram);
+			else if (op.byte_xfer)
+				Ldrb(data, ram);
 			else
-				Mov(w1, regalloc->map(op.arg[2].getReg().armreg));
+			{
+				Ldr(data, ram);
+				if ((address & 3) != 0)
+					Ror(data, data, (address & 3) * 8);
+			}
+			return;
 		}
 
-		call(recompiler::getMemOp(op.op_type == ArmOp::LDR, op.byte_xfer));
+		Register address = toRegister(op.arg[0], w2);
+		if (hasOffset)
+		{
+			const Operand by = getOperand(offset, w1);
+			if (op.add_offset)
+				Add(w2, address, by);
+			else
+				Sub(w2, address, by);
+			address = w2;
+		}
+		const Register data = toRegister(load ? op.rd : op.arg[2], w1);
+		const auto callHandler = [=]() {
+			if (!load)
+				Mov(w1, data);
+			Mov(w0, address);
+			call(handler);
+			if (load)
+				Mov(data, w0);
+		};
+		if (!direct)
+		{
+			keepingFlags(flags, callHandler);
+			return;
+		}
+		// Deadcast: the sound RAM in line
+		FarAccess& far = farAccess(callHandler);
+		Tbnz(address, 23, &far.entry);
+		And(w3, address, mask);
+		const MemOperand ram(x29, x3);
+		if (!load && op.byte_xfer)
+			Strb(data, ram);
+		else if (!load)
+			Str(data, ram);
+		else if (op.byte_xfer)
+			Ldrb(data, ram);
+		else
+		{
+			// not on 4 bytes: turned
+			Lsl(w1, address, 3);
+			Ldr(w0, ram);
+			Ror(data, w0, w1);
+		}
+		Bind(&far.back);
+	}
 
-		if (op.op_type == ArmOp::LDR)
-			Mov(regalloc->map(op.rd.getReg().armreg), w0);
+	// Deadcast: LDM and STM, between arm_Reg and the sound RAM
+	void emitBlockTransfer(const ArmOp& op)
+	{
+		const bool load = op.op_type == ArmOp::LDM;
+		const u32 opcode = op.arg[0].getImmediate();
+		const u32 pc = op.arg[1].getImmediate();
+		const u32 list = opcode & 0xffff;
+		const int count = __builtin_popcount(list);
+		const Arm7Reg base = (Arm7Reg)((opcode >> 16) & 15);
+		const bool baseInList = list & (1 << base);
+		const bool writeBack = (opcode & (1 << 21)) != 0 && !(load && baseInList);
+		const bool up = opcode & (1 << 23);
+		const bool before = opcode & (1 << 24);
+
+		const auto interpret = [=]() {
+			Mov(w0, pc + 8);
+			Str(w0, arm_reg_operand(RN_PC));
+			Mov(w0, opcode);
+			call((void *)recompiler::interpret);
+		};
+		if (!load && aramJournal)
+		{
+			keepingFlags(flags, interpret);
+			return;
+		}
+
+		FarAccess& far = farAccess(interpret);
+		Ldr(w1, arm_reg_operand(base));
+		Add(w2, w1, (up ? 0 : -4 * count) + (up == before ? 4 : 0));	// the lowest address
+		Tbnz(w2, 23, &far.entry);
+		And(w3, w2, ARAM_MASK & ~3);
+		Add(w0, w3, 4 * (count - 1));
+		Tbnz(w0, __builtin_ctz(ARAM_SIZE), &far.entry);				// past the end
+		Add(x3, x29, x3);
+		if (writeBack)
+			Add(w1, w1, up ? 4 * count : -4 * count);
+		// the first register is stored before the base changes
+		const bool writeBackFirst = writeBack && !load && baseInList && (list & ((1 << base) - 1)) != 0;
+		if (writeBackFirst)
+			Str(w1, arm_reg_operand(base));
+
+		int offset = 0;
+		for (int reg = 0; reg < 15; )
+		{
+			if ((list & (1 << reg)) == 0)
+			{
+				reg++;
+				continue;
+			}
+			int run = 1;
+			while (run < 4 && reg + run < 15 && (list & (1 << (reg + run))) != 0)
+				run++;
+			if (run == 3)
+				run = 2;
+			const CPURegister through = run == 4 ? CPURegister(q0) : run == 2 ? CPURegister(d0) : CPURegister(w0);
+			const MemOperand ram(x3, offset);
+			const MemOperand registers = arm_reg_operand((Arm7Reg)reg);
+			Ldr(through, load ? ram : registers);
+			Str(through, load ? registers : ram);
+			offset += run * 4;
+			reg += run;
+		}
+		if (list & 0x8000)
+		{
+			if (load)
+			{
+				Ldr(w0, MemOperand(x3, offset));
+				Str(w0, arm_reg_operand(R15_ARM_NEXT));
+			}
+			else
+			{
+				Mov(w0, pc + 12);
+				Str(w0, MemOperand(x3, offset));
+			}
+		}
+		if (writeBack && !writeBackFirst)
+			Str(w1, arm_reg_operand(base));
+		spendCycles(8 + 2 * count + (load && (list & 0x8000) != 0 ? 1 : 0));
+		Bind(&far.back);
 	}
 
 	void emitBranch(const ArmOp& op)
@@ -518,10 +693,7 @@ class Arm7Compiler : public MacroAssembler
 		if (op.arg[0].isImmediate())
 			Mov(w0, op.arg[0].getImmediate());
 		else
-		{
-			Mov(w0, regalloc->map(op.arg[0].getReg().armreg));
-			And(w0, w0, 0xfffffffc);
-		}
+			And(w0, regalloc->map(op.arg[0].getReg().armreg), 0xfffffffc);
 		Str(w0, arm_reg_operand(R15_ARM_NEXT));
 	}
 
@@ -550,9 +722,43 @@ class Arm7Compiler : public MacroAssembler
 
 	void emitFallback(const ArmOp& op)
 	{
-		set_flags = false;
 		Mov(w0, op.arg[0].getImmediate());
 		call((void*)recompiler::interpret);
+	}
+
+	// Deadcast: straight on to the next block, unless there is an interrupt or no cycle left: the dispatcher's
+	void emitExit()
+	{
+		Label dispatch;
+		Ldp(w1, w3, arm_reg_operand(INTR_PEND));	// and CYCL_CNT
+		Ldr(w0, arm_reg_operand(R15_ARM_NEXT));
+		Orr(w1, w1, Operand(w3, LSR, 31));
+		Cbnz(w1, &dispatch);
+		Ubfx(w2, w0, 2, 21);						// Note: assuming address space == 8 MB (23 bits)
+		Ldr(x3, MemOperand(x26, x2, LSL, 3));
+		Br(x3);
+		Bind(&dispatch);
+		jump((void *)arm_dispatch);
+	}
+	void emitExit(u32 pc)
+	{
+		static_assert(CYCL_CNT == INTR_PEND + 1);
+		const u32 entry = (pc & (ARAM_SIZE_MAX - 1)) / 4;
+		Label dispatch;
+		Mov(w0, pc);
+		Ldp(w1, w3, arm_reg_operand(INTR_PEND));
+		Str(w0, arm_reg_operand(R15_ARM_NEXT));
+		Orr(w1, w1, Operand(w3, LSR, 31));
+		Cbnz(w1, &dispatch);
+		if (recompiler::EntryPoints[entry] != arm_compilecode)
+			jump(recompiler::execToWrite((void *)recompiler::EntryPoints[entry]));
+		else
+		{
+			Ldr(x3, MemOperand(x26, entry * sizeof(void *)));
+			Br(x3);
+		}
+		Bind(&dispatch);
+		jump((void *)arm_dispatch);
 	}
 
 public:
@@ -567,25 +773,51 @@ public:
 
 		regalloc = new AArch64ArmRegAlloc(*this, block_ops);
 
-		for (u32 i = 0; i < block_ops.size(); i++)
+		// Deadcast: where the block goes when it is known: by its last op, and if that is conditional, by the one before
+		const auto setsNext = [](const ArmOp& op) {
+			return op.op_type == ArmOp::MOV && op.condition == ArmOp::AL && op.rd.isReg()
+					&& op.rd.getReg().armreg == R15_ARM_NEXT && op.arg[0].isImmediate() && !op.arg[0].isShifted();
+		};
+		size_t count = block_ops.size();
+		const ArmOp *branch = nullptr;		// the last op, a jump to a known address
+		const ArmOp *otherwise = nullptr;	// the op before, if the jump is conditional
+		if (count >= 1 && (block_ops[count - 1].op_type == ArmOp::B || block_ops[count - 1].op_type == ArmOp::BL)
+				&& block_ops[count - 1].arg[0].isImmediate())
+		{
+			if (block_ops[count - 1].condition == ArmOp::AL)
+				branch = &block_ops[--count];
+			else if (count >= 2 && setsNext(block_ops[count - 2]))
+			{
+				branch = &block_ops[--count];
+				otherwise = &block_ops[--count];
+			}
+		}
+		else if (count >= 1 && setsNext(block_ops[count - 1]))
+			branch = &block_ops[--count];
+
+		for (u32 i = 0; i < count; i++)
 		{
 			const ArmOp& op = block_ops[i];
 			DEBUG_LOG(AICA_ARM, "-> %s", op.toString().c_str());
 
-			set_flags = op.flags & ArmOp::OP_SETS_FLAGS;
-			logical_op_set_flags = op.isLogicalOp() && set_flags;
-			set_carry_bit = false;
-			//bool save_v_flag = true;	// FIXME is this needed?
+			// Deadcast: the interpreter tests the condition itself
+			const bool conditional = op.condition != ArmOp::AL && op.op_type != ArmOp::FALLBACK;
+			const bool set = op.flags & ArmOp::OP_SETS_FLAGS;
+			const bool callsOut = op.op_type == ArmOp::MRS || op.op_type == ArmOp::MSR || op.op_type == ArmOp::FALLBACK;
+			if (callsOut || (conditional && set && setsOnlyNZ(op)))
+				saveFlags();
+			if (readsCarry(op) || (conditional && set && !setsOnlyNZ(op)))
+				loadFlags(Flags::All);
+			else if (conditional)
+				loadFlags(flagsOf(op.condition));
 
-			Label *condLabel = nullptr;
-
-			if (op.flags & (ArmOp::OP_READS_FLAGS|ArmOp::OP_SETS_FLAGS))
-				loadFlags();
-
-			if (op.op_type != ArmOp::FALLBACK)
-				condLabel = startConditional(op.condition);
-
-			regalloc->load(i);
+			if (op.usesAllRegs())
+				regalloc->load(i);
+			Label skip;
+			if (conditional)
+				B(&skip, unless(op.condition));
+			if (!op.usesAllRegs())
+				regalloc->load(i);
 
 			if (op.op_type <= ArmOp::MVN)
 				// data processing op
@@ -600,22 +832,37 @@ public:
 				emitMRS(op);
 			else if (op.op_type == ArmOp::MSR)
 				emitMSR(op);
+			else if (op.op_type <= ArmOp::MLA)
+				emitMultiply(op);
+			else if (op.op_type <= ArmOp::STM)
+				emitBlockTransfer(op);
 			else if (op.op_type == ArmOp::FALLBACK)
 				emitFallback(op);
 			else
 				die("invalid");
-
-			storeFlags();
+			if (callsOut)
+				flags = Flags::None;
 
 			regalloc->store(i);
 
-			endConditional(condLabel);
+			Bind(&skip);
 		}
 
-		ptrdiff_t offset = reinterpret_cast<uintptr_t>(arm_dispatch) - GetBuffer()->GetStartAddress<uintptr_t>();
-		Label arm_dispatch_label;
-		BindToOffset(&arm_dispatch_label, offset);
-		B(&arm_dispatch_label);
+		saveFlags();
+		if (otherwise != nullptr)
+		{
+			Label notTaken;
+			loadFlags(flagsOf(branch->condition));
+			B(&notTaken, unless(branch->condition));
+			emitExit(branch->arg[0].getImmediate());
+			Bind(&notTaken);
+			emitExit(otherwise->arg[0].getImmediate());
+		}
+		else if (branch != nullptr)
+			emitExit(branch->arg[0].getImmediate());
+		else
+			emitExit();
+		emitFarAccesses();
 
 		FinalizeCode();
 		verify((size_t)GetBuffer()->GetCursorOffset() <= GetBuffer()->GetCapacity());
@@ -624,20 +871,6 @@ public:
 				GetBuffer()->GetStartAddress<void*>(), GetBuffer()->GetEndAddress<void*>());
 		recompiler::advance(GetBuffer()->GetSizeInBytes());
 
-#if 0
-		Instruction* instr_start = (Instruction *)codestart;
-		Instruction* instr_end = GetBuffer()->GetEndAddress<Instruction*>();
-		Decoder decoder;
-		Disassembler disasm;
-		decoder.AppendVisitor(&disasm);
-		Instruction* instr;
-		for (instr = instr_start; instr < instr_end; instr += kInstructionSize) {
-			decoder.Decode(instr);
-			DEBUG_LOG(AICA_ARM, "arm64 arec\t %p:\t%s",
-					   reinterpret_cast<void*>(instr),
-					   disasm.GetOutput());
-		}
-#endif
 		delete regalloc;
 		regalloc = nullptr;
 		JITWriteProtect(true);
@@ -664,7 +897,7 @@ public:
 		call((void*)recompiler::compile);
 		B(&arm_dispatch_label);
 
-		// arm_mainloop(regs, entry points)
+		// arm_mainloop(regs, entry points, sound RAM)
 		arm_mainloop = (arm_mainloop_t)recompiler::writeToExec(GetCursorAddress<void *>());
 
 		Stp(x25, x26, MemOperand(sp, -96, AddrMode::PreIndex));
@@ -689,6 +922,7 @@ public:
 
 		Mov(x28, x0);		// arm7 registers
 		Mov(x26, x1);		// lookup base
+		Mov(x29, x2);		// sound RAM
 
 		// arm_dispatch:
 		Bind(&arm_dispatch_label);

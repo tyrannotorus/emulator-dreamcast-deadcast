@@ -1,3 +1,4 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-12-27: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
 #pragma once
 #if FEAT_SHREC != DYNAREC_NONE
 #define sh4dec(str) void dec_##str (u32 op)
@@ -30,6 +31,13 @@ sh4dec(i0000_0000_0000_1001);
 sh4dec(i1111_0011_1111_1101);
 sh4dec(i1111_1011_1111_1101);
 sh4dec(i0100_nnnn_0010_0100);
+sh4dec(i1100_1111_iiii_iiii);
+sh4dec(i1100_1110_iiii_iiii);
+sh4dec(i1100_1101_iiii_iiii);
+sh4dec(i1100_1100_iiii_iiii);
+sh4dec(i0011_nnnn_mmmm_1111);
+sh4dec(i0011_nnnn_mmmm_1011);
+sh4dec(i0000_0000_0010_1000);
 sh4dec(i0100_nnnn_0010_0101);
 sh4dec(i0100_nnnn_0110_1010);
 sh4dec(i0100_nnnn_0110_0110);

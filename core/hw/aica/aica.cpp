@@ -698,7 +698,11 @@ void applyThreadedAudio()
 	// in step for a netplay session only (one begun or over: the game is loaded again)
 	sync();
 	worker::inStep = config::GGPOEnable && worker::running();
-	aramJournal = worker::inStep;
+	if (aramJournal != worker::inStep)
+	{
+		aramJournal = worker::inStep;
+		arm::flushCode();	// its stores
+	}
 	if (worker::inStep)
 	{
 		journal::toAica.reset(1 << 18);

@@ -63,8 +63,22 @@ class Sh4CodeBuffer
 public:
 	// Return the current position of the code buffer, where new code should be emitted.
 	void *get();
-	// Advance the buffer position by 'size' bytes.
-	void advance(u32 size);
+	// Deadcast: room for a block of this many ops at get(). The long term buffer is in chunks: the code that runs goes in a
+	// chunk's first part, the code that rarely does (slow paths, failed checks) in the rest, within a conditional branch's
+	// reach (1 MB) of it: the CPU's instruction cache then holds code that runs, not what is between
+	void prepare(u32 ops);
+	// Deadcast: from get(), the bytes a block may use, both parts and all between
+	u32 capacity();
+	// Deadcast: from get() to where its code that rarely runs goes; 0: right after the rest (the temporary buffer)
+	u32 coldOffset();
+	// Advance the buffer position by 'size' bytes. Deadcast: and coldSize in the chunk's other part
+	void advance(u32 size, u32 coldSize = 0);
+	// Deadcast: for a block about to be written at get(): words nearby, within a tbnz's reach (32 KB) of its start, for branches to
+	// its code that rarely runs, out of that reach. Not next to the block: they are never run but for one in thousands
+	// of its runs. nullptr in the temporary buffer
+	u32 *islands(u32 count);
+	// Deadcast: for an address in a block's code that rarely runs, the start of the block's code; any other as it is
+	void *blockCode(void *p);
 	// Return the available free space in bytes.
 	u32 getFreeSpace();
 	// Return a pointer to the beginning of the code buffer.
@@ -80,10 +94,25 @@ public:
 	void reset(bool temporary);
 
 private:
+	void startChunk(u32 start);
+	u32 islandsStart = 0, islandsUsed = 0, islandsEnd = 0;		// the last ones, before the blocks they are for
+	struct ColdCode
+	{
+		u32 start, size, block;
+	};
+	std::vector<ColdCode> coldCode;		// in the order of their addresses
+	bool coldCodeGone = false;			// the cache was emptied: until the next, a block thrown away may still run
+	u32 chunkStart = 0;
+	u32 coldStart = 0;					// where the chunk's second part starts
+	u32 lastCold = 0;
+	u64 hotBytes = 0, coldBytes = 0;	// so far, for the parts' sizes
 	u32 lastAddr = 0;
 	u32 tempLastAddr = 0;
 	bool tempBuffer = false;
 };
+
+// Deadcast: Sh4CodeBuffer::blockCode, a RW address
+void *rdv_blockCode(void *p);
 
 class Sh4Dynarec
 {

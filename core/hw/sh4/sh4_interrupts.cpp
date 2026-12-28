@@ -1,3 +1,5 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-12-27: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+// Changes: Copyright 2026 tyrannotorus
 /*
 	Interrupt list caching and handling
 
@@ -92,14 +94,16 @@ static const InterptSourceList_Entry InterruptSourceList[sh4_INT_ID_COUNT] =
 alignas(64) static Sh4ExceptionCode InterruptEnvId[32];
 //Maps piid -> 1<<siid
 alignas(64) static u32 InterruptBit[32];
+// Deadcast: what a write to SR reads and sets, together (sh4_interrupts.h)
+InterruptState interruptState;
 //Maps sh4 interrupt level to inclusive bitfield
-alignas(64) static u32 InterruptLevelBit[16];
+static constexpr u32 (&InterruptLevelBit)[16] = interruptState.levelBit;
 
 static void Do_Interrupt(Sh4ExceptionCode intEvn);
 
-static u32 interrupt_vpend; // Vector of pending interrupts
-static u32 interrupt_vmask; // Vector of masked interrupts             (-1 inhibits all interrupts)
-static u32 decoded_srimask; // Vector of interrupts allowed by SR.IMSK (-1 inhibits all interrupts)
+static constexpr u32& interrupt_vpend = interruptState.pend; // Vector of pending interrupts
+static constexpr u32& interrupt_vmask = interruptState.enabled; // Vector of masked interrupts             (-1 inhibits all interrupts)
+static constexpr u32& decoded_srimask = interruptState.srMask; // Vector of interrupts allowed by SR.IMSK (-1 inhibits all interrupts)
 
 //bit 0 ~ 27 : interrupt source 27:0. 0 = lowest level, 27 = highest level.
 static void recalc_pending_itrs()
