@@ -1,3 +1,4 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-10-31: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
 /*
 	Copyright 2020 flyinghead
 
@@ -149,6 +150,21 @@ static ArmOp decodeArmOp(u32 opcode, u32 arm_pc)
 		if ((bits.op_type & 4) == 0 && bits.imm_op == 0 && bits.shift_by_reg && bits._zero != 0)
 		{
 			// MUL, MLA or SWP
+			if (recompiler::WholeSet && bits.op_type <= 1 && bits.shift_type == 0
+					&& bits.rn != RN_PC && bits.rm != RN_PC && bits.shift_reg != RN_PC && bits.rd != RN_PC)
+			{
+				// Deadcast: rd and rn trade places in these
+				op.op_type = bits.op_type == 0 ? ArmOp::MUL : ArmOp::MLA;
+				op.rd = ArmOp::Operand((Arm7Reg)bits.rn);
+				op.arg[0] = ArmOp::Operand((Arm7Reg)bits.rm);
+				op.arg[1] = ArmOp::Operand((Arm7Reg)bits.shift_reg);
+				if (op.op_type == ArmOp::MLA)
+					op.arg[2] = ArmOp::Operand((Arm7Reg)bits.rd);
+				if (bits.set_flags)
+					op.flags |= ArmOp::OP_SETS_FLAGS;
+				op.cycles = 0;	// they depend on rs
+				return op;
+			}
 			op.op_type = ArmOp::FALLBACK;
 			op.arg[0] = ArmOp::Operand(opcode);
 			op.cycles = 0;
@@ -246,10 +262,10 @@ static ArmOp decodeArmOp(u32 opcode, u32 arm_pc)
 							op.arg[argidx] = ArmOp::Operand(next_pc << op.arg[argidx].shift_value);
 							break;
 						case ArmOp::LSR:
-							op.arg[argidx] = ArmOp::Operand(next_pc >> op.arg[argidx].shift_value);
+							op.arg[argidx] = ArmOp::Operand(op.arg[argidx].shift_value == 0 ? 0 : next_pc >> op.arg[argidx].shift_value);	// Deadcast: 0 is by 32
 							break;
 						case ArmOp::ASR:
-							op.arg[argidx] = ArmOp::Operand((int)next_pc >> op.arg[argidx].shift_value);
+							op.arg[argidx] = ArmOp::Operand((int)next_pc >> (op.arg[argidx].shift_value == 0 ? 31 : op.arg[argidx].shift_value));
 							break;
 						default:
 							break;
@@ -463,6 +479,11 @@ static ArmOp decodeArmOp(u32 opcode, u32 arm_pc)
 			op.op_type = ArmOp::FALLBACK;
 			op.arg[0] = ArmOp::Operand(opcode);
 			op.cycles = 0;
+			if (recompiler::WholeSet && !(opcode & (1 << 22)) && reg_list != 0 && bits.rn != RN_PC)
+			{
+				op.op_type = bits.load ? ArmOp::LDM : ArmOp::STM;
+				op.arg[1] = ArmOp::Operand(arm_pc);
+			}
 
 			if ((opcode & 0x8000) && bits.load)	// LDM w/ pc
 				op.flags |= ArmOp::OP_SETS_PC;
@@ -486,7 +507,7 @@ static void block_ssa_pass()
 	std::array<u32, RN_ARM_REG_COUNT> versions{};
 	for (auto it = block_ops.begin(); it != block_ops.end(); it++)
 	{
-		if (it->op_type == ArmOp::FALLBACK)
+		if (it->usesAllRegs())
 			for (auto& v : versions)
 				v++;
 		else
@@ -739,7 +760,7 @@ void run(u32 samples)
 		if (Arm7Enabled)
 		{
 			arm_Reg[CYCL_CNT].I += ARM_CYCLES_PER_SAMPLE;
-			arm_mainloop(arm_Reg, recompiler::EntryPoints);
+			arm_mainloop(arm_Reg, recompiler::EntryPoints, &aica_ram[0]);
 		}
 		timeStep();
 	}

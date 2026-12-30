@@ -71,7 +71,6 @@ enum ta_state
 
 #define ta_cur_state  (ta_fsm[2048])
 
-u8 ta_fsm[2049];	//[2048] stores the current state
 u32 ta_fsm_cl=7;
 
 u32 taRenderPass;
@@ -513,6 +512,7 @@ void ta_vtx_ListInit(bool continuation)
 		taRenderPass++;
 	SetCurrentTARC(TA_OL_BASE);
 	ta_tad.ClearPartial();
+	taFeed.setLimit(ta_ctx != nullptr);
 	markObjectListBlocks(taRenderPass);
 
 	ta_cur_state = TAS_NS;
@@ -528,16 +528,19 @@ void ta_vtx_SoftReset()
 
 static void DYNACALL ta_thd_data32_i(const simd256_t *data)
 {
-	if (ta_ctx == NULL)
+	if (unlikely(ta_tad.thd_data >= taFeed.limit))
 	{
-		INFO_LOG(PVR, "Warning: data sent to TA prior to ListInit. Ignored");
-		return;
-	}
-	if (ta_tad.End() - ta_tad.thd_root >= (ptrdiff_t)TA_DATA_SIZE)
-	{
-		INFO_LOG(PVR, "Warning: TA data buffer overflow");
-		asic_RaiseInterrupt(holly_MATR_NOMEM);
-		return;
+		if (ta_ctx == NULL)
+		{
+			INFO_LOG(PVR, "Warning: data sent to TA prior to ListInit. Ignored");
+			return;
+		}
+		if (ta_tad.End() - ta_tad.thd_root >= (ptrdiff_t)TA_DATA_SIZE)
+		{
+			INFO_LOG(PVR, "Warning: TA data buffer overflow");
+			asic_RaiseInterrupt(holly_MATR_NOMEM);
+			return;
+		}
 	}
 
 	simd256_t* dst = (simd256_t*)ta_tad.thd_data;
@@ -568,41 +571,71 @@ static void DYNACALL ta_thd_data32_i(const simd256_t *data)
 	}
 }
 
-// Deadcast: for the dynarec's store queue flush (rec_arm64.cpp): the transition it found to handle, and
-// where the TA's data and context are
+// Deadcast: for the dynarec's store queue flush (rec_arm64.cpp): the transition it found to handle
 void DYNACALL ta_vtx_handle(u32 trans)
 {
 	ta_handle_cmd(trans);
 }
-extern u8 **const taDataWrite = &ta_tad.thd_data;
-extern const ptrdiff_t taDataRootOffset = offsetof(tad_context, thd_root) - offsetof(tad_context, thd_data);
-extern void **const taContext = (void **)&ta_ctx;
-extern const size_t taDataSize = TA_DATA_SIZE;
 
 void DYNACALL ta_vtx_data32(const SQBuffer *data)
 {
 	ta_thd_data32_i((const simd256_t *)data);
 }
 
+// Deadcast: count (not 0) times 32 bytes copied to the TA's data, up to and with one whose transition is to be handled;
+// the state after the last one. As ta_thd_data32_i, the state kept in a register
+static u32 feedRun(const SQBuffer *& data, u8 *& dst, u32& count, u32 state)
+{
+#if HOST_CPU == CPU_ARM64
+	u32 pcw, index;
+	asm volatile(
+		"1:	ldr		%w[pcw], [%[data]]\n"
+		"	subs	%w[count], %w[count], #1\n"
+		"	ldp		q0, q1, [%[data]], #32\n"
+		// the state, the parameter's type (bits 29-31) and its object control's bits 2-6
+		"	lsr		%w[index], %w[pcw], #29\n"
+		"	ubfx	%w[pcw], %w[pcw], #2, #5\n"
+		"	bfi		%w[index], %w[state], #3, #8\n"
+		"	bfi		%w[pcw], %w[index], #5, #11\n"
+		"	stp		q0, q1, [%[dst]], #32\n"
+		"	ldrb	%w[state], [%[fsm], %x[pcw]]\n"
+		"	b.eq	2f\n"
+		"	tst		%w[state], #0xf0\n"
+		"	b.eq	1b\n"
+		"2:\n"
+		: [data] "+r"(data), [dst] "+r"(dst), [count] "+r"(count), [state] "+r"(state), [pcw] "=&r"(pcw), [index] "=&r"(index)
+		: [fsm] "r"(ta_fsm)
+		: "v0", "v1", "cc", "memory");
+#else
+	do
+	{
+		const PCW pcw = *(const PCW *)data;
+		*(simd256_t *)dst = *(const simd256_t *)data;
+		data++;
+		dst += 32;
+		state = ta_fsm[(state << 8) | (pcw.ParaType << 5) | ((pcw.obj_ctrl >> 2) & 31)];
+	} while (--count != 0 && (state & 0xF0) == 0);
+#endif
+	return state;
+}
+
 void ta_vtx_data(const SQBuffer *data, u32 size)
 {
-	while (size >= 4)
+	while (size != 0)
 	{
-		ta_thd_data32_i((simd256_t *)data);
-		data++;
-		ta_thd_data32_i((simd256_t *)data);
-		data++;
-		ta_thd_data32_i((simd256_t *)data);
-		data++;
-		ta_thd_data32_i((simd256_t *)data);
-		data++;
-		size -= 4;
-	}
-
-	while (size > 0)
-	{
-		ta_thd_data32_i((simd256_t *)data);
-		data++;
-		size--;
+		if (ta_tad.thd_data >= taFeed.limit)
+		{
+			// no context, or full
+			ta_vtx_data32(data++);
+			size--;
+			continue;
+		}
+		const u32 count = std::min<size_t>(size, (taFeed.limit - ta_tad.thd_data + 31) / 32);
+		u32 left = count;
+		const u32 trans = feedRun(data, ta_tad.thd_data, left, ta_cur_state);
+		size -= count - left;
+		ta_cur_state = trans;
+		if (trans & 0xF0)
+			ta_handle_cmd(trans);
 	}
 }

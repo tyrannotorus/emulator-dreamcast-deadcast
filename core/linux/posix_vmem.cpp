@@ -184,11 +184,10 @@ bool init(void **vmem_base_addr, void **sh4rcb_addr, size_t ramSize)
 	ptrint = (ptrint + 0x10000 - 1) & (~0xffff);
 	*sh4rcb_addr = (void*)ptrint;
 	*vmem_base_addr = (void*)(ptrint + sizeof(Sh4RCB));
-	const size_t fpcb_size = sizeof(((Sh4RCB *)NULL)->fpcb);
-	void *sh4rcb_base_ptr  = (void*)(ptrint + fpcb_size);
 
-	// Now map the memory for the SH4 context, do not include FPCB on purpose (paged on demand).
-	region_unlock(sh4rcb_base_ptr, sizeof(Sh4RCB) - fpcb_size);
+	// Now map the memory for the SH4 context, do not include FPCB on purpose (paged on demand, but for what is in the
+	// context's page: addrspace.cpp, bm_reset).
+	region_unlock((void *)(ptrint + offsetof(Sh4RCB, cntx)), sizeof(Sh4Context));
 
 	return true;
 }

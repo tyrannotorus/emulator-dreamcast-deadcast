@@ -97,7 +97,13 @@ public:
 	TextureType tex_type;
 	u32 startAddress;	// texture data start address in vram
 
+	// Deadcast: what a lookup reads, together (BaseVulkanRenderer::GetTexture, once a polygon)
 	u32 dirty;			// frame number at which texture was overwritten
+	u32 palette_hash;	// Palette hash at time of last update
+	u32 inFlight = 0;	// a bit for each frame in flight that uses it (TextureCache)
+	std::atomic_int custom_load_in_progress;
+	u8* custom_image_data;		// loaded custom image data
+
 	vram_block* lock_block;
 
 	u32 mmStartAddress; // pixel data start address of max level mipmap
@@ -111,8 +117,6 @@ public:
 
 	u32 Updates;
 
-	//used for palette updates
-	u32 palette_hash;			// Palette hash at time of last update
 	u32 texture_hash;			// xxhash of texture data, used for custom textures
 	// Deadcast: dataHash() of the data it last uploaded, and what it was uploaded as
 	u64 uploadedHash = 0;
@@ -125,10 +129,8 @@ public:
 	bool anySolidTexel = true;
 	u32 old_vqtexture_hash;		// legacy hash for vq textures
 	u32 old_texture_hash;		// legacy hash
-	u8* custom_image_data;		// loaded custom image data
 	u32 custom_width;
 	u32 custom_height;
-	std::atomic_int custom_load_in_progress;
 	bool is_custom_replaced;	// True if the texture currently on the GPU is the custom replacement
 	bool gpuPalette;
 	u8 area;
@@ -199,7 +201,7 @@ public:
 				&& !tcw.VQ_Comp
 				&& area == 0;
 	}
-	static void SetDirectXColorOrder(bool enabled);
+	static void refreshPalettes();
 };
 
 template<typename Texture>
@@ -224,6 +226,13 @@ public:
 		else
 			key |= (u64)(tcw.full & TCWTextureCacheMask.full) << 32;
 
+		// Deadcast: the few hundred a frame uses are found here
+		Found& found = lastFound[(key * 0x9E3779B97F4A7C15ull) >> 56];
+		if (found.texture != nullptr && found.key == key)
+		{
+			found.texture->tcw.StrideSel = tcw.StrideSel;
+			return found.texture;
+		}
 		auto it = cache.find(key);
 
 		Texture* texture;
@@ -237,6 +246,7 @@ public:
 		{
 			texture = &cache.emplace(std::make_pair(key, Texture(tsp, tcw, area))).first->second;
 		}
+		found = { key, texture };
 
 		return texture;
 	}
@@ -265,38 +275,24 @@ public:
 		return getTextureCacheData(tsp, tcw, 0);
 	}
 
-	void CollectCleanup()
-	{
-		std::vector<u64> list;
-
-		u32 TargetFrame = std::max((u32)120, FrameCount) - 120;
-
-		for (const auto& [id, texture] : cache)
-		{
-			if (texture.dirty && texture.dirty < TargetFrame)
-				list.push_back(id);
-
-			if (list.size() > 5)
-				break;
-		}
-
-		for (u64 id : list)
-		{
-			if (cache.find(id)->second.Delete())
-				cache.erase(id);
-		}
-	}
-
 	void Clear()
 	{
 		for (auto& [id, texture] : cache)
 			texture.Delete();
 
+		lastFound.fill({});
 		cache.clear();
 		INFO_LOG(RENDERER, "Texture cache cleared");
 	}
 
 protected:
+	// Out of the cache: every erase goes through here
+	void erase(u64 key)
+	{
+		lastFound[(key * 0x9E3779B97F4A7C15ull) >> 56] = {};
+		cache.erase(key);
+	}
+
 	std::unordered_map<u64, Texture> cache;
 	// Only use TexU and TexV from TSP in the cache key
 	//     TexV : 7, TexU : 7
@@ -305,6 +301,15 @@ protected:
 	const TCW TCWTextureCacheMask = { { 0x1FFFFF, 0, 1, 7, 1, 1 } };
 	//     TexAddr : 0x1FFFFF, PalSelect : 0, PixelFmt : 7, VQ_Comp : 1, MipMapped : 1
 	const TCW TCWPalTextureCacheMask = { { 0x1FFFFF, 0, 0, 7, 1, 1 } };
+
+private:
+	// Deadcast: getTextureCacheData's last, by their key
+	struct Found
+	{
+		u64 key;
+		Texture *texture;
+	};
+	std::array<Found, 256> lastFound{};
 };
 
 template<typename Packer = RGBAPacker>

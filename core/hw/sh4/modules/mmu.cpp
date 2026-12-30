@@ -481,10 +481,10 @@ void mmuDispatchCacheFlush()
 	mmuwin::flushDispatch();
 	if (mmuDispatchFilled.count <= MmuFilled::Max)
 		for (u32 i = 0; i < mmuDispatchFilled.count; i++)
-			mmuDispatchCache[mmuDispatchFilled.index[i]].vaddr = 1;
+			mmuDispatchCache[mmuDispatchFilled.index[i]].empty(mmuDispatchFilled.index[i]);
 	else
-		for (MmuDispatchEntry& entry : mmuDispatchCache)
-			entry.vaddr = 1;
+		for (u32 i = 0; i < MmuDispatchEntries; i++)
+			mmuDispatchCache[i].empty(i);
 	mmuDispatchFilled.count = 0;
 }
 static const bool mmuDispatchCacheEmpty = (mmuDispatchFilled.count = MmuFilled::Max + 1, mmuDispatchCacheFlush(), true);

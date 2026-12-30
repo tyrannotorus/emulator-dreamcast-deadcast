@@ -1,3 +1,4 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-12-27: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
 /*
 	Ugly, hacky, bad code
 	It decodes sh4 opcodes too
@@ -327,6 +328,72 @@ sh4dec(i0100_nnnn_0010_0101)
 	Sh4RegType rn=(Sh4RegType)(reg_r0+n);
 
 	Emit(shop_rocr,rn,rn,reg_sr_T,0,shil_param(),reg_sr_T);
+}
+
+// Deadcast: these went through the interpreter
+//clrmac
+sh4dec(i0000_0000_0010_1000)
+{
+	Emit(shop_mov32, reg_macl, mk_imm(0));
+	Emit(shop_mov32, reg_mach, mk_imm(0));
+}
+
+// T: the signed result does not fit
+static void dec_overflow(u32 op, shilop operation)
+{
+	const Sh4RegType rn = (Sh4RegType)(reg_r0 + GetN(op));
+	const Sh4RegType rm = (Sh4RegType)(reg_r0 + GetM(op));
+	Emit(operation, reg_temp, rn, rm);
+	// added: the operands' signs differ from the result's; subtracted: rn's differs from both
+	Emit(shop_xor, reg_sr_T, rm, operation == shop_add ? reg_temp : rn);
+	Emit(shop_xor, rn, rn, reg_temp);
+	Emit(shop_and, reg_sr_T, reg_sr_T, rn);
+	Emit(shop_shr, reg_sr_T, reg_sr_T, mk_imm(31));
+	Emit(shop_mov32, rn, reg_temp);
+}
+//addv <REG_M>,<REG_N>
+sh4dec(i0011_nnnn_mmmm_1111)
+{
+	dec_overflow(op, shop_add);
+}
+//subv <REG_M>,<REG_N>
+sh4dec(i0011_nnnn_mmmm_1011)
+{
+	dec_overflow(op, shop_sub);
+}
+
+static void dec_readGbrByte()
+{
+	state.info.has_readm = true;
+	Emit(shop_readm, reg_temp, reg_gbr, shil_param(), 1, reg_r0);
+}
+static void dec_changeGbrByte(u32 op, shilop operation)
+{
+	dec_readGbrByte();
+	Emit(operation, reg_temp, reg_temp, mk_imm(GetImm8(op)));
+	state.info.has_writem = true;
+	Emit(shop_writem, shil_param(), reg_gbr, reg_temp, 1, reg_r0);
+}
+//tst.b #<imm8>,@(R0,GBR)
+sh4dec(i1100_1100_iiii_iiii)
+{
+	dec_readGbrByte();
+	Emit(shop_test, reg_sr_T, reg_temp, mk_imm(GetImm8(op)));
+}
+//and.b #<imm8>,@(R0,GBR)
+sh4dec(i1100_1101_iiii_iiii)
+{
+	dec_changeGbrByte(op, shop_and);
+}
+//xor.b #<imm8>,@(R0,GBR)
+sh4dec(i1100_1110_iiii_iiii)
+{
+	dec_changeGbrByte(op, shop_xor);
+}
+//or.b #<imm8>,@(R0,GBR)
+sh4dec(i1100_1111_iiii_iiii)
+{
+	dec_changeGbrByte(op, shop_or);
 }
 
 static const Sh4RegType SREGS[] =
@@ -840,8 +907,11 @@ static bool dec_generic(u32 op)
 					Emit(shop_and, mk_reg(reg_sr_T), mk_reg(div_som_reg1), mk_imm(1));
 					Emit(shop_shr, mk_reg(div_som_reg1), mk_reg(div_som_reg1), mk_imm(1));
 
-					Emit(shop_div32p2, mk_reg(div_som_reg3), mk_reg(div_som_reg3), mk_reg(div_som_reg2), 0, mk_reg(reg_sr_T));
-					
+					// Deadcast: the remainder as the SH4 leaves it, less the divisor when T is 0 (shop_div32p2 with no sign)
+					Emit(shop_sub, mk_reg(reg_temp), mk_reg(reg_sr_T), mk_imm(1));
+					Emit(shop_and, mk_reg(reg_temp), mk_reg(reg_temp), mk_reg(div_som_reg2));
+					Emit(shop_sub, mk_reg(div_som_reg3), mk_reg(div_som_reg3), mk_reg(reg_temp));
+
 					for (int i = 1; i <= 64; i++)
 					{
 						u16 op = IReadMem16(state.cpu.rpc + i * 2);

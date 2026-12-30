@@ -1,3 +1,5 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-12-27: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+// Changes: Copyright 2026 tyrannotorus
 /*
 	Copyright 2021 flyinghead
 
@@ -26,7 +28,6 @@
 #include "elan.h"
 
 // ta.cpp
-extern u8 ta_fsm[2049];	//[2048] stores the current state
 extern u32 ta_fsm_cl;
 extern u32 taRenderPass;
 // pvr_regs.cpp

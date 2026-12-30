@@ -64,10 +64,10 @@ void clearDispatch(int i, bool all)
 	MmuFilled *filled = dispatchFilled(i);
 	if (!all && filled->count <= MmuFilled::Max)
 		for (u32 j = 0; j < filled->count; j++)
-			cache[filled->index[j]].vaddr = 1;
+			cache[filled->index[j]].empty(filled->index[j]);
 	else
 		for (u32 j = 0; j < MmuDispatchEntries; j++)
-			cache[j].vaddr = 1;
+			cache[j].empty(j);
 	filled->count = 0;
 }
 

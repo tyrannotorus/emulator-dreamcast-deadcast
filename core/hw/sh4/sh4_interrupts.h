@@ -1,3 +1,5 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-12-27: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+// Changes: Copyright 2026 tyrannotorus
 #pragma once
 #include "sh4_if.h"
 
@@ -89,6 +91,16 @@ inline static void InterruptMask(InterruptID intr, bool v)
 int UpdateINTC();
 
 void Do_Exception(u32 epc, Sh4ExceptionCode expEvn);
+
+// Deadcast: the interrupts' state a write to SR reads and sets: here too for the dynarec, which does it itself
+struct alignas(64) InterruptState
+{
+	u32 levelBit[16];	// by SR.IMASK, the interrupts it holds
+	u32 pend;
+	u32 enabled;
+	u32 srMask;			// the interrupts SR lets through
+};
+extern InterruptState interruptState;
 
 bool SRdecode();
 void SIIDRebuild();

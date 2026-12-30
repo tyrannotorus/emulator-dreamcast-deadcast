@@ -8,6 +8,11 @@
 #include <glm/glm.hpp>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+#include <type_traits>
 #include <vector>
 
 class BaseTextureCacheData;
@@ -67,9 +72,29 @@ struct PolyParam
 	int lightModel;
 	bool envMapping[2];
 	bool constantColor[2];
-	// Deadcast (markSolidTranslucent): a later strip reaches behind its solid pixels; all its pixels are solid
+	// Deadcast (markSolid, ta_util.cpp): a later strip reaches behind its solid pixels; all its pixels are solid
 	bool solidDepth;
 	bool allSolid;
+	// Deadcast: a vertex may be infinite, and then is left out of the index (ta_strips.h)
+	bool suspect;
+	// Deadcast: the vertices its index names, all of them from lowest to highest, once it is made with primitive restart
+	// (else none are noted). For Drawer::hintIndexRange
+	u32 lowest;
+	u32 highest;
+
+	void noVertices()
+	{
+		lowest = ~0u;
+		highest = 0;
+	}
+	// Indices put down for one strip: in order (ta_strips.h)
+	void addVertices(const u32 *strip, const u32 *end)
+	{
+		if (strip == end)
+			return;
+		lowest = std::min(lowest, strip[0]);
+		highest = std::max(highest, end[-1]);
+	}
 
 	void init()
 	{
@@ -98,23 +123,50 @@ struct PolyParam
 		constantColor[1] = false;
 		solidDepth = false;
 		allSolid = false;
+		suspect = true;
+		noVertices();
 	}
 
 	// Deadcast: its solid pixels' depth is written as it is drawn, or in a pass before the list
 	bool writesSolidDepth() const { return solidDepth && allSolid; }
 	bool needsSolidDepthPass() const { return solidDepth && !allSolid; }
 
+	// two words at a time
+	template<typename T>
+	static u64 pair(const T& first)
+	{
+		u64 words;
+		memcpy(&words, &first, sizeof(words));
+		return words;
+	}
+	// what counts of pcw and isp
+	static constexpr u64 DrawnBy = 0xF4000000000300CEull;
+
+	// Deadcast: the same for polygons equivalent as below
+	u64 equivalenceHash() const
+	{
+		u64 h = pair(tsp) * 0x9E3779B97F4A7C15ull;
+		h = (h ^ (h >> 32) ^ (pair(pcw) & DrawnBy)) * 0xC2B2AE3D27D4EB4Full;
+		h = (h ^ (h >> 32) ^ pair(tsp1) ^ tileclip) * 0x9E3779B97F4A7C15ull;
+		return h;
+	}
+
 	bool equivalentIgnoreCullingDirection(const PolyParam& other) const
 	{
-		return ((pcw.full ^ other.pcw.full) & 0x300CE) == 0
-			&& ((isp.full ^ other.isp.full) & 0xF4000000) == 0
-			&& tcw.full == other.tcw.full
-			&& tsp.full == other.tsp.full
-			&& tileclip == other.tileclip
-			&& tcw1.full == other.tcw1.full
-			&& tsp1.full == other.tsp1.full
-			&& mvMatrix == other.mvMatrix
-			&& normalMatrix == other.normalMatrix
+		// what differs most often first
+		static_assert(offsetof(PolyParam, tcw) == offsetof(PolyParam, tsp) + 4);
+		static_assert(offsetof(PolyParam, isp) == offsetof(PolyParam, pcw) + 4);
+		static_assert(offsetof(PolyParam, tcw1) == offsetof(PolyParam, tsp1) + 4);
+		if (pair(tsp) != pair(other.tsp)
+				|| ((pair(pcw) ^ pair(other.pcw)) & DrawnBy) != 0
+				|| tileclip != other.tileclip
+				|| pair(tsp1) != pair(other.tsp1)
+				|| mvMatrix != other.mvMatrix)
+			return false;
+		// the rest is set for Naomi 2 only (ta_add_poly)
+		if (mvMatrix == -1)
+			return true;
+		return normalMatrix == other.normalMatrix
 			&& projMatrix == other.projMatrix
 			&& glossCoef[0] == other.glossCoef[0]
 			&& glossCoef[1] == other.glossCoef[1]
@@ -156,7 +208,82 @@ struct ModTriangle
 	f32 x0,y0,z0,x1,y1,z1,x2,y2,z2;
 };
 
+// Deadcast: a strip of a translucent list, until the order they are drawn in is known. Only what is drawn together then gets
+// a PolyParam (buildTranslucent)
+struct TranslucentStrip
+{
+	float x0, y0, z0;	// what its vertices span, but for the infinite ones
+	u32 first;
+	float x1, y1, z1;
+	u32 count;
+	u32 poly;			// its polygon, in the list's own
+	u32 depth;			// the lowest z of all its vertices, as unsigned bits
+	u8 alpha0, alpha1;	// the lowest and the highest of the base colour
+	bool suspect;		// PolyParam::suspect
+	bool unbounded;		// it has an infinite vertex
+	bool solidDepth;	// PolyParam::solidDepth, allSolid
+	bool allSolid;
+	u16 unused;
+};
+static_assert(sizeof(TranslucentStrip) == 48);
+
 constexpr size_t MAX_PASSES = 10;
+
+// Deadcast: vertices and indices, by the ten thousand a frame. Its user writes past the end, in room made before, and
+// then moves the end.
+template<typename T>
+class Storage
+{
+	static_assert(std::is_trivially_copyable_v<T>);
+	T *first = nullptr;
+	T *last = nullptr;
+	T *limit = nullptr;
+
+public:
+	Storage() = default;
+	Storage(const Storage&) = delete;
+	Storage& operator=(const Storage&) = delete;
+	~Storage() {
+		free(first);
+	}
+
+	T *data() { return first; }
+	const T *data() const { return first; }
+	T *end() { return last; }
+	const T *end() const { return last; }
+	size_t size() const { return last - first; }
+	bool empty() const { return last == first; }
+	T& operator[](size_t i) { return first[i]; }
+	const T& operator[](size_t i) const { return first[i]; }
+	T& back() { return last[-1]; }
+
+	void clear() { last = first; }
+	// up to what was written
+	void setEnd(T *end) { last = end; }
+
+	// room for so many more: returns the end, where they go
+	T *room(size_t count)
+	{
+		if ((size_t)(limit - last) < count)
+		{
+			const size_t used = size();
+			const size_t total = std::max(used + count, (size_t)(limit - first) * 2);
+			T *p = (T *)realloc((void *)first, total * sizeof(T));
+			if (p == nullptr)
+				throw std::bad_alloc();
+			first = p;
+			last = p + used;
+			limit = p + total;
+		}
+		return last;
+	}
+	void push_back(const T& value)
+	{
+		const T copy = value;
+		*room(1) = copy;
+		last++;
+	}
+};
 
 struct  tad_context
 {
@@ -284,10 +411,10 @@ struct rend_context
 	RGBAColor fog_clamp_min;
 	RGBAColor fog_clamp_max;
 
-	std::vector<Vertex> verts;
+	Storage<Vertex> verts;
 	std::vector<VertexNormal> normals;	// Deadcast: Naomi 2's, for the vertices at the same index (ta_add_vertex)
-	std::vector<u32> idx;
-	std::vector<ModTriangle> modtrig;
+	Storage<u32> idx;
+	Storage<ModTriangle> modtrig;
 	std::vector<ModifierVolumeParam> global_param_mvo;
 	std::vector<ModifierVolumeParam> global_param_mvo_tr;
 
@@ -315,7 +442,8 @@ struct rend_context
 		// Reserve space for background poly
 		global_param_op.emplace_back();
 		global_param_op.back().init();
-		verts.resize(4);
+		verts.clear();
+		verts.setEnd(verts.room(4) + 4);
 		normals.clear();
 
 		fZ_max = 1.0f;
@@ -369,14 +497,15 @@ struct TA_context
 	{
 		tad.Reset((u8*)allocAligned(32, TA_DATA_SIZE));
 
-		rend.verts.reserve(32768);
-		rend.idx.reserve(32768);
+		rend.verts.room(32768);
+		memset((void *)rend.verts.data(), 0, 4 * sizeof(Vertex));
+		rend.idx.room(32768);
 		rend.global_param_op.reserve(4096);
 		rend.global_param_pt.reserve(4096);
 		rend.global_param_tr.reserve(4096);
 		rend.global_param_mvo.reserve(4096);
 		rend.global_param_mvo_tr.reserve(4096);
-		rend.modtrig.reserve(16384);
+		rend.modtrig.room(16384);
 
 		if (settings.platform.isNaomi2())
 		{
@@ -404,7 +533,20 @@ struct TA_context
 };
 
 extern TA_context* ta_ctx;
-extern tad_context ta_tad;
+// Deadcast: what 32 bytes sent to the TA read and write, together, for the dynarec's store queue flush (rec_arm64.cpp)
+struct alignas(64) TaFeed
+{
+	u8 *limit;			// where the data may no longer be written: nullptr without a context, or when it was full
+	tad_context tad;
+	u8 fsm[2049];		// the TA's state machine (ta.cpp); [2048] stores the current state
+
+	void setLimit(bool context) {
+		limit = context && tad.thd_old_data - tad.thd_root < (ptrdiff_t)TA_DATA_SIZE ? tad.thd_root + TA_DATA_SIZE : nullptr;
+	}
+};
+extern TaFeed taFeed;
+static constexpr tad_context& ta_tad = taFeed.tad;
+static constexpr u8 (&ta_fsm)[2049] = taFeed.fsm;
 
 TA_context* tactx_Pop(u32 addr);
 void tactx_Term();
@@ -449,12 +591,15 @@ void getRegionTileAddrAndSize(u32& address, u32& size);
 void setTileClipping(rend_context& ctx);
 
 void sortTriangles(rend_context& ctx, RenderPass& pass, const RenderPass& previousPass);
-void sortPolyParams(std::vector<PolyParam>& polys, int first, int end, rend_context& ctx);
 void fix_texture_bleeding(const std::vector<PolyParam>& polys, int first, int end, rend_context& ctx);
+void fix_texture_bleeding(const PolyParam& poly, u32 first, u32 count, rend_context& ctx);
 void makeIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx);
-void makePrimRestartIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx, const u8 *joins = nullptr);
-void markSolidTranslucent(std::vector<PolyParam>& polys, int first, int end, const rend_context& ctx);
-const u8 *regroupTranslucent(std::vector<PolyParam>& polys, int first, int end, bool baseMerge, const rend_context& ctx);
+int makePrimRestartIndex(std::vector<PolyParam>& polys, int first, int end, bool merge, rend_context& ctx);
+// Deadcast: the corners at the 1/16 pixels the GPU would round them to, with their depth there (ta_corners.cpp).
+// viewport: from the vertices to the pixels of a picture of this size
+void placeCorners(rend_context& ctx, const glm::mat4& viewport, int width, int height);
+void buildTranslucent(rend_context& ctx, RenderPass& pass, const RenderPass& previousPass, const std::vector<PolyParam>& polys,
+		Storage<TranslucentStrip>& strips, bool primRestart);
 
 class TAParserException : public FlycastException
 {

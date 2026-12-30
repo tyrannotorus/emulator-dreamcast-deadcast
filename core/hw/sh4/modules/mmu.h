@@ -177,9 +177,14 @@ static inline uintptr_t mmuHostPage(u32 vaddr, u32 paddr) {
 // mmuAddressLUT and the block table). Emptied with mmuAddressLUT and when blocks are discarded.
 struct MmuDispatchEntry
 {
-	u32 vaddr;	// an odd address when empty: those are never looked up here
+	u32 vaddr;	// an odd address when empty
 	u32 pad;
 	void *code;
+
+	// Deadcast: with one whose entry is another (genDispatchIndex): no pc looked up here matches it, odd ones neither
+	void empty(u32 index) {
+		vaddr = index == 0 ? 3 : 1;
+	}
 };
 constexpr u32 MmuDispatchEntries = 16384;	// Deadcast: 4096 thrashed (Windows CE: DLLs, kernel)
 extern MmuDispatchEntry mmuDispatchCache[MmuDispatchEntries];

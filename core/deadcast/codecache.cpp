@@ -164,7 +164,7 @@ void warm()
 	}
 	const auto start = std::chrono::steady_clock::now();
 	// compiled as while the SH4 runs: with the CPU stopped (as at a state load) a block's exits go back to
-	// the main loop for good instead of to the stubs that link them on first use (RelinkBlock)
+	// the main loop for good instead of to the stubs that link them on first use (writeExits)
 	const u32 running = Sh4cntx.CpuRunning;
 	Sh4cntx.CpuRunning = 1;
 	// Deadcast: under the MMU, the CPU as loaded is left as it was: the cycles the MMU's lookups charge given back,

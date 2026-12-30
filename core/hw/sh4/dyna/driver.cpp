@@ -39,20 +39,101 @@ void *Sh4CodeBuffer::get()
 	return tempBuffer ? &TempCodeCache[tempLastAddr] : &CodeCache[lastAddr];
 }
 
-void Sh4CodeBuffer::advance(u32 size)
+// Deadcast: the long term buffer's chunks (ngen.h). A block's room is reckoned from its ops, well over what they take
+constexpr u32 ChunkSize = 512_KB;
+static_assert(CODE_SIZE % ChunkSize == 0);
+constexpr u32 LargestHot = 64_KB, LargestCold = 256_KB;	// a block's, at the most
+constexpr u32 IslandsSize = 2_KB, IslandsReach = 28_KB;	// words for the blocks starting in the next 28 KB
+
+void Sh4CodeBuffer::startChunk(u32 start)
 {
-	if (tempBuffer)
-		tempLastAddr += size;
-	else
-		lastAddr += size;
+	verify(start + ChunkSize <= CODE_SIZE);
+	chunkStart = lastAddr = start;
+	// as the code so far has been
+	const u64 total = hotBytes + coldBytes;
+	const u32 hot = total < 256_KB ? 160_KB : (u32)(ChunkSize * hotBytes / total) & ~(u32)PAGE_MASK;
+	coldStart = lastCold = start + std::clamp<u32>(hot, 96_KB, 224_KB);
+	islandsStart = islandsUsed = islandsEnd = 0;
 }
 
+void Sh4CodeBuffer::prepare(u32 ops)
+{
+	if (tempBuffer)
+		return;
+	const u32 hot = std::min<u32>(4_KB + ops * 64, LargestHot);
+	const u32 cold = std::min<u32>(4_KB + ops * 320, LargestCold);
+	if (lastAddr + IslandsSize + hot > coldStart || lastCold + cold > chunkStart + ChunkSize)
+		startChunk(chunkStart + ChunkSize);
+	if (islandsUsed + 2 * sizeof(u32) > islandsEnd || lastAddr - islandsStart > IslandsReach)
+	{
+		islandsStart = islandsUsed = lastAddr;
+		lastAddr = islandsEnd = lastAddr + IslandsSize;
+	}
+}
+
+u32 *Sh4CodeBuffer::islands(u32 count)
+{
+	if (tempBuffer)
+		return nullptr;
+	u32 *words = (u32 *)&CodeCache[islandsUsed];
+	islandsUsed += count * sizeof(u32);
+	verify(islandsUsed <= islandsEnd);
+	return words;
+}
+
+u32 Sh4CodeBuffer::capacity() {
+	return tempBuffer ? TEMP_CODE_SIZE - tempLastAddr : chunkStart + ChunkSize - lastAddr;
+}
+
+u32 Sh4CodeBuffer::coldOffset() {
+	return tempBuffer ? 0 : lastCold - lastAddr;
+}
+
+void Sh4CodeBuffer::advance(u32 size, u32 coldSize)
+{
+	if (tempBuffer)
+	{
+		tempLastAddr += size + coldSize;
+		verify(tempLastAddr <= TEMP_CODE_SIZE);
+		return;
+	}
+	if (coldSize != 0)
+	{
+		if (coldCodeGone)
+			coldCode.clear();
+		coldCodeGone = false;
+		coldCode.push_back({ lastCold, coldSize, lastAddr });
+	}
+	hotBytes += size;
+	coldBytes += coldSize;
+	lastAddr += size;
+	lastCold += coldSize;
+	verify(lastAddr <= coldStart && lastCold <= chunkStart + ChunkSize);
+}
+
+void *Sh4CodeBuffer::blockCode(void *p)
+{
+	const size_t offset = (u8 *)p - CodeCache;
+	if (offset >= CODE_SIZE)
+		return p;
+	auto it = std::upper_bound(coldCode.begin(), coldCode.end(), offset, [](size_t o, const ColdCode& cold) { return o < cold.start; });
+	if (it == coldCode.begin() || offset - (--it)->start >= it->size)
+		return p;
+	return &CodeCache[it->block];
+}
+
+void *rdv_blockCode(void *p) {
+	return codeBuffer.blockCode(p);
+}
+
+// Deadcast: with room for the largest block, else 0 (but for the chunks left)
 u32 Sh4CodeBuffer::getFreeSpace()
 {
 	if (tempBuffer)
 		return TEMP_CODE_SIZE - tempLastAddr;
-	else
-		return CODE_SIZE - lastAddr;
+	const u32 chunkEnd = chunkStart + ChunkSize;
+	const bool room = coldStart - lastAddr >= IslandsSize + LargestHot && chunkEnd - lastCold >= LargestCold;
+	return CODE_SIZE - chunkEnd + (room ? chunkEnd - lastCold : 0);
 }
 
 void *Sh4CodeBuffer::getBase()
@@ -76,7 +157,10 @@ void Sh4CodeBuffer::reset(bool temporary)
 	if (temporary)
 		tempLastAddr = 0;
 	else
-		lastAddr = 0;
+	{
+		startChunk(0);
+		coldCodeGone = true;
+	}
 }
 
 void Sh4Recompiler::clear_temp_cache(bool full)
@@ -372,6 +456,10 @@ void* DYNACALL rdv_LinkBlock(u8* code,u32 dpc)
 	}
 
 	DynarecCodeEntryPtr rv = findOrCompile();  // Returns rx ptr
+	// Deadcast: the code cache may have been emptied to compile it: this block is gone then, with other code where its
+	// own was. Linking it wrote its exit over that
+	if (!stale_block && bm_GetBlock(code) != rbi)
+		stale_block = true;
 
 	if (mmu_enabled())
 	{
@@ -395,9 +483,7 @@ void* DYNACALL rdv_LinkBlock(u8* code,u32 dpc)
 		{
 			rbi->mmuNoLink = true;
 		}
-		u32 ncs = rbi->relink_offset + rbi->Relink();
-		// Deadcast: the block's out of line code follows its exit (rec_arm64.cpp): its size stays
-		verify(rbi->host_code_size >= ncs);
+		rbi->Relink();
 		return (void *)rv;
 	}
 	if (!stale_block)
@@ -429,9 +515,7 @@ void* DYNACALL rdv_LinkBlock(u8* code,u32 dpc)
 
 			nxt->AddRef(rbi);
 		}
-		u32 ncs = rbi->relink_offset + rbi->Relink();
-		// Deadcast: the block's out of line code follows its exit (rec_arm64.cpp): its size stays
-		verify(rbi->host_code_size >= ncs);
+		rbi->Relink();
 	}
 	else
 	{
@@ -473,6 +557,7 @@ void Sh4Recompiler::Init()
 	verify(CodeCache != nullptr);
 
 	TempCodeCache = CodeCache + CODE_SIZE;
+	codeBuffer.reset(false);
 	sh4Dynarec->init(*getContext(), codeBuffer);
 	bm_ResetCache();
 }

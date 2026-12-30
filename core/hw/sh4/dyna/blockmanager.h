@@ -23,6 +23,8 @@ struct RuntimeBlockInfo
 	DynarecCodeEntryPtr code;
 
 	u32 host_code_size;	//in bytes
+	// Deadcast: its code that rarely runs, away from the rest (Sh4CodeBuffer::prepare): where from code, and its size
+	u32 coldOffset = 0, coldSize = 0;
 	u32 sh4_code_size; //in bytes
 
 	fpscr_t fpu_cfg;
@@ -42,6 +44,8 @@ struct RuntimeBlockInfo
 
 	u32 relink_offset;
 	u32 relink_data;
+	// Deadcast: from code, what its exits go through when not to a linked block, and the instructions of each (rec_arm64.cpp)
+	u32 exitAway = 0, exitAwaySize = 0;
 	u64 runs = 0;	// Deadcast: times run, counted when profiling (deadcast/profiler.h)
 	// Deadcast: under the MMU, the bytes of the pc check its code starts with, which a linked exit to
 	// its vaddr enters past
@@ -62,6 +66,8 @@ struct RuntimeBlockInfo
 	bool read_only;
 	// Deadcast: a conditional exit tests T where it is pinned (w18), not a copy of it in w29 (rec_arm64.cpp)
 	bool exitTestsT = false;
+	// Deadcast: and when its last op is the comparison setting T, the flags: the host condition T is 1 under, else -1
+	int exitCond = -1;
 	// Deadcast: the RAM it read into constants (ssa.cpp), offset and size: a write there throws it away too
 	std::vector<std::pair<u32, u32>> constReads;
 

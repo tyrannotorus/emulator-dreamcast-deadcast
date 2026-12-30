@@ -10,6 +10,7 @@
 #include "ta_ctx.h"
 #include "pvr_mem.h"
 #include "Renderer_if.h"
+#include "ta_strips.h"
 #include "cfg/option.h"
 
 #include <algorithm>
@@ -20,12 +21,6 @@
 #undef verify
 #define verify(x)
 #endif
-
-static u8 f32_su8_tbl[65536];
-
-static u8 float_to_satu8(float val) {
-	return f32_su8_tbl[(u32&)val >> 16];
-}
 
 static TA_context *vd_ctx;
 #define vd_rc (vd_ctx->rend)
@@ -60,7 +55,7 @@ public:
 			CurrentPPlist = &vd_rc.global_param_pt;
 			break;
 		case ListType_Translucent:
-			CurrentPPlist = &vd_rc.global_param_tr;
+			CurrentPPlist = recording ? &trPolys : &vd_rc.global_param_tr;
 			break;
 		case ListType_Opaque_Modifier_Volume:
 		case ListType_Translucent_Modifier_Volume:
@@ -71,8 +66,71 @@ public:
 		}
 		CurrentList = listType;
 		CurrentPP = nullptr;
+		startIndexing();
 
 		return true;
+	}
+
+	// Before a context's data (bytes of it) is parsed. indexStrips: the strips of the opaque and punch-through lists are
+	// put in the index as they end, a run of them in one PolyParam. Else each keeps its own, for makePrimRestartIndex.
+	// Those of the translucent list are only noted (trStrips): buildTranslucent draws up its polygons.
+	static void startPass(size_t bytes, bool first, bool indexStrips)
+	{
+		reserve(bytes);
+		// (three for a vertex at the most: itself, a restart and one twice)
+		if (indexStrips)
+			vd_rc.idx.room(bytes / 32 * 3 + 64);
+		trStrips.clear();
+		trStrips.room(bytes / 32 + 1);
+		if (recording && CurrentPPlist == &trPolys && CurrentPP != nullptr)
+		{
+			// the list goes on from the pass before, and its polygon with it
+			const PolyParam open = *CurrentPP;
+			trPolys.clear();
+			trPolys.push_back(open);
+			CurrentPP = &trPolys.front();
+			CurrentPP->count = 0;
+		}
+		else
+			trPolys.clear();
+		trOpen = trPolys.size();
+		recording = true;
+		firstPass = first;
+		opaqueStart = first ? 0 : vd_rc.global_param_op.size();
+		punchThroughStart = vd_rc.global_param_pt.size();
+		indexing = indexStrips;
+		joined = false;
+		startIndexing();
+	}
+
+	// Room for the vertices of so many bytes: sprites have the most for their size, 4 in 64
+	static void reserve(size_t bytes) {
+		vd_rc.verts.room(bytes / 16 + strips::Slack);
+		vd_rc.modtrig.room(bytes / 64 + 1);
+	}
+
+	static void endPasses() {
+		indexing = indexNow = recording = recordNow = false;
+	}
+
+	// The pass has nothing in its translucent list
+	static bool noTranslucent() {
+		return trStrips.empty() && trPolys.size() <= trOpen;
+	}
+
+	// The background's strip, which comes before the first pass
+	static void indexBackground()
+	{
+		PolyParam& pp = vd_rc.global_param_op.front();
+		withoutBlending(pp);
+		u32 *out = vd_rc.idx.room(strips::indexSize(pp.count));
+		const u32 first = vd_rc.idx.size();
+		u32 * const end = strips::indexStrip(out, vd_rc, pp.first, pp.count, true, pp.isp.CullMode, false);
+		pp.noVertices();
+		pp.addVertices(out, end);
+		vd_rc.idx.setEnd(end);
+		pp.first = first;
+		pp.count = vd_rc.idx.size() - first;
 	}
 
 	static void endList()
@@ -104,6 +162,191 @@ public:
 	}
 
 protected:
+	static void startIndexing() {
+		indexNow = indexing && (CurrentList == ListType_Opaque || CurrentList == ListType_Punch_Through);
+		recordNow = recording && CurrentList == ListType_Translucent;
+	}
+
+	// The opaque polygons of the first pass are not blended
+	static void withoutBlending(PolyParam& pp)
+	{
+		pp.tsp.DstInstr = 0;
+		pp.tsp.SrcInstr = 1;
+	}
+
+	// A polygon's parameters are in: its strips follow
+	static void startStrips(PolyParam& pp)
+	{
+		if (indexNow && firstPass && CurrentList == ListType_Opaque)
+			withoutBlending(pp);
+		stripStart = vd_rc.verts.size();
+		suspect = false;
+		joined = false;
+	}
+
+	// The vertices since the last strip are one
+	static void endStrip()
+	{
+		const u32 count = vd_rc.verts.size() - stripStart;
+		if (count == 0)
+			return;
+		if (indexNow)
+			indexStrip(count);
+		else if (recordNow)
+		{
+			TranslucentStrip& strip = *trStrips.room(1);
+			strip.first = stripStart;
+			strip.count = count;
+			strip.poly = CurrentPP - trPolys.data();
+			strip.suspect = suspect;
+			strip.solidDepth = strip.allSolid = false;
+			strips::measure(strip, vd_rc.verts.data());
+			trStrips.setEnd(&strip + 1);
+			CurrentPP->count += count;
+		}
+		else
+		{
+			CurrentPP->count = count;
+			CurrentPP->suspect = suspect;
+			nextPolyParam();
+			CurrentPP->first = vd_rc.verts.size();
+		}
+		stripStart = vd_rc.verts.size();
+		suspect = false;
+	}
+
+	static void nextPolyParam()
+	{
+		CurrentPPlist->push_back(*CurrentPP);
+		CurrentPP = &CurrentPPlist->back();
+		CurrentPP->count = 0;
+	}
+
+	// The polygon that the current one's strips are indexed in, as makePrimRestartIndex would: the last one if it is drawn
+	// the same way (twice: but culled the other way around), else itself
+	static PolyParam *indexHead(bool& twice)
+	{
+		const u32 indexed = vd_rc.idx.size();
+		twice = false;
+		if (CurrentPP->count != 0)
+		{
+			if (CurrentPP->first + CurrentPP->count == indexed)
+				return CurrentPP;
+			// another list came between
+			nextPolyParam();
+		}
+		PolyParam * const pp = CurrentPP;
+		PolyParam * const before = pp - 1;
+		const size_t start = CurrentList == ListType_Opaque ? opaqueStart : punchThroughStart;
+		if (joined || (CurrentPPlist->size() - 1 > start && before->count != 0 && before->first + before->count == indexed
+				&& pp->equivalentIgnoreCullingDirection(*before)))
+		{
+			joined = true;
+			twice = pp->isp.CullMode >= 2 && pp->isp.CullMode != before->isp.CullMode;
+			return before;
+		}
+		pp->first = indexed;
+		return pp;
+	}
+
+	// The strips that follow each other from data on, put in the index at once. Returns where it stopped: at what is no
+	// vertex, or near the end of the data (endStrip and readStrip go on from there)
+	template<u32 Type>
+	static const u8 *indexRun(const u8 *data, const u8 *end, const strips::Faces& faces)
+	{
+		if ((size_t)(end - data) < 4 * strips::Formats[Type].size)
+			return data;
+		bool twice;
+		PolyParam * const head = indexHead(twice);
+		u32 * const begin = vd_rc.idx.end();
+		const u32 first = stripStart;
+		strips::Run run { data, vd_rc.verts.end(), begin };
+		run.depth = strips::Range(vd_rc.fZ_max).depth;
+		if (head->count != 0)
+			*run.index++ = ~0u;
+		if (twice)
+		{
+			*run.index++ = first;
+			strips::readRun<Type, true>(run, end, first, faces);
+		}
+		else
+			strips::readRun<Type, false>(run, end, first, faces);
+		if (run.suspect)
+			// strip by strip then: a vertex may have to be left out
+			return data;
+		u32 next = run.vertices - vd_rc.verts.data();
+		if (!run.open)
+			// the restart, and the first vertex of a strip that is not there
+			run.index -= 1 + twice;
+		else
+		{
+			// back to where the last strip began
+			const u32 *stop = run.index;
+			while (run.index != begin && run.index[-1] != ~0u)
+				run.index--;
+			next -= stop - run.index - twice;
+			if (run.index != begin)
+				run.index--;
+		}
+		if (run.index != begin)
+		{
+			if (head->count == 0)
+			{
+				head->noVertices();
+				head->lowest = first;
+			}
+			head->highest = next - 1;
+			head->count += run.index - begin;
+			vd_rc.idx.setEnd(run.index);
+		}
+		strips::Range range(1.f);
+		range.depth = run.depth;
+		vd_rc.fZ_max = range.nearest();
+		vd_rc.verts.setEnd(run.vertices);
+		stripStart = next;
+		return run.data;
+	}
+
+	// The same for a translucent list: its strips are noted
+	template<u32 Type>
+	static const u8 *recordRun(const u8 *data, const u8 *end, const strips::Faces& faces)
+	{
+		if ((size_t)(end - data) < strips::Formats[Type].size)
+			return data;
+		strips::Range range(vd_rc.fZ_max);
+		Vertex *out = vd_rc.verts.end();
+		TranslucentStrip *strip = trStrips.end();
+		data = strips::readTranslucent<Type>(data, end, vd_rc.verts.data(), out, strip, CurrentPP - trPolys.data(), range.depth, faces);
+		vd_rc.fZ_max = range.nearest();
+		vd_rc.verts.setEnd(out);
+		trStrips.setEnd(strip);
+		const u32 next = vd_rc.verts.size();
+		CurrentPP->count += next - stripStart;
+		stripStart = next;
+		return data;
+	}
+
+	// Puts the strip in the index
+	static void indexStrip(u32 count)
+	{
+		bool twice;
+		PolyParam * const head = indexHead(twice);
+		u32 * const begin = vd_rc.idx.room(strips::indexSize(count));
+		u32 *out = begin;
+		if (head->count != 0)
+			*out++ = ~0u;
+		else
+			head->noVertices();
+		const u32 * const strip = out;
+		out = strips::indexStrip(out, vd_rc, stripStart, count, suspect, CurrentPP->isp.CullMode, twice);
+		head->addVertices(strip, out);
+		vd_rc.idx.setEnd(out);
+		head->count += out - begin;
+		if (head->count == 0)
+			// all its vertices were left out
+			nextPolyParam();
+	}
+
 	typedef Ta_Dma* DYNACALL TaListFP(Ta_Dma* data, Ta_Dma* data_end);
 	typedef void TACALL TaPolyParamFP(void* ptr);
 
@@ -138,6 +381,9 @@ protected:
 		CurrentPP = nullptr;
 		CurrentPPlist = nullptr;
 		VertexDataFP = NullVertexData;
+		stripStart = 0;
+		suspect = false;
+		joined = false;
 	}
 
 	static const u32 *ta_type_lut;
@@ -157,7 +403,22 @@ protected:
 
 	static u32 CurrentList;
 	static TaListFP *VertexDataFP;
+
+	inline static bool firstPass;
+	inline static bool indexing;	// strips of the opaque and punch-through lists are indexed as they end (startPass)
+	inline static bool indexNow;	// and this is such a list
+	inline static size_t opaqueStart;	// the polygons from before the pass
+	inline static size_t punchThroughStart;
+	inline static u32 stripStart;	// the strip's first vertex
+	inline static bool suspect;		// one of its vertices may have to be left out
+	inline static bool joined;		// the polygon's strips go with those of the polygon before it
+	inline static bool recording;	// strips of the translucent list are noted in trStrips (startPass)
+	inline static bool recordNow;	// and this is that list
+	inline static size_t trOpen;	// the polygons in trPolys from the pass before
+	inline static const PolyParam blank = [] { PolyParam pp; pp.init(); return pp; }();
 public:
+	inline static std::vector<PolyParam> trPolys;	// the pass's translucent polygons
+	inline static Storage<TranslucentStrip> trStrips;	// and their strips
 	static std::vector<PolyParam> *CurrentPPlist;
 	static PolyParam* CurrentPP;
 	static TaListFP* TaCmd;
@@ -179,79 +440,8 @@ std::vector<PolyParam>* BaseTAParser::CurrentPPlist;
 BaseTAParser::TaListFP *BaseTAParser::TaCmd;
 BaseTAParser::TaListFP *BaseTAParser::VertexDataFP;
 
-template<int Red = 0, int Green = 1, int Blue = 2, int Alpha = 3>
-class TAParserTempl : public BaseTAParser
+class TAParser : public BaseTAParser
 {
-	//part : 0 fill all data , 1 fill upper 32B , 2 fill lower 32B
-	//Poly decoder , will be moved to pvr code
-	template <u32 poly_type,u32 part>
-	static Ta_Dma* TACALL ta_handle_poly(Ta_Dma* data,Ta_Dma* data_end)
-	{
-		TA_VertexParam* vp=(TA_VertexParam*)data;
-		u32 rv=0;
-
-		if constexpr (part == 2)
-		{
-			TaCmd=ta_main;
-		}
-
-		switch (poly_type)
-		{
-#define ver_32B_def(num) \
-case num : {\
-AppendPolyVertex##num(&vp->vtx##num);\
-rv=SZ32; }\
-break;
-
-			//32b , always in one pass :)
-			ver_32B_def(0);//(Non-Textured, Packed Color)
-			ver_32B_def(1);//(Non-Textured, Floating Color)
-			ver_32B_def(2);//(Non-Textured, Intensity)
-			ver_32B_def(3);//(Textured, Packed Color)
-			ver_32B_def(4);//(Textured, Packed Color, 16bit UV)
-			ver_32B_def(7);//(Textured, Intensity)
-			ver_32B_def(8);//(Textured, Intensity, 16bit UV)
-			ver_32B_def(9);//(Non-Textured, Packed Color, with Two Volumes)
-			ver_32B_def(10);//(Non-Textured, Intensity,	with Two Volumes)
-
-#undef ver_32B_def
-
-#define ver_64B_def(num) \
-case num : {\
-/*process first half*/\
-	if constexpr (part != 2)\
-	{\
-	rv+=SZ32;\
-	AppendPolyVertex##num##A(&vp->vtx##num##A);\
-	}\
-	/*process second half*/\
-	if constexpr (part == 0)\
-	{\
-	AppendPolyVertex##num##B(&vp->vtx##num##B);\
-	rv+=SZ32;\
-	}\
-	else if constexpr (part == 2)\
-	{\
-	AppendPolyVertex##num##B((TA_Vertex##num##B*)data);\
-	rv+=SZ32;\
-	}\
-	}\
-	break;
-
-
-			//64b , may be on 2 pass
-			ver_64B_def(5);//(Textured, Floating Color)
-			ver_64B_def(6);//(Textured, Floating Color, 16bit UV)
-			ver_64B_def(11);//(Textured, Packed Color,	with Two Volumes)	
-			ver_64B_def(12);//(Textured, Packed Color, 16bit UV, with Two Volumes)
-			ver_64B_def(13);//(Textured, Intensity,	with Two Volumes)
-			ver_64B_def(14);//(Textured, Intensity, 16bit UV, with Two Volumes)
-#undef ver_64B_def
-		}
-
-		return data+rv;
-	};
-
 	//Code Splitter/routers
 
 	static Ta_Dma* TACALL ta_modvolB_32(Ta_Dma* data,Ta_Dma* data_end)
@@ -274,9 +464,27 @@ case num : {\
 		else
 		{
 			//all 64B done
-			AppendModVolVertexA(&vp->mvolA);
-			AppendModVolVertexB(&vp->mvolB);
-			return data+SZ64;
+			// the nine coordinates follow each other
+			static_assert(sizeof(ModTriangle) == 36);
+			const bool kept = IsModVolList(CurrentList);
+			const bool goOn = !settings.platform.isNaomi2();
+			ModTriangle *out = vd_rc.modtrig.end();
+			do
+			{
+				__builtin_prefetch((const u8 *)data + strips::ReadAhead);
+				if (kept)
+				{
+					const u32 *in = (const u32 *)data + 1;
+					u32 *words = (u32 *)out++;
+					const uint32x4_t a = vld1q_u32(in), b = vld1q_u32(in + 4);
+					words[8] = in[8];
+					vst1q_u32(words, a);
+					vst1q_u32(words + 4, b);
+				}
+				data += SZ64;
+			} while (goOn && data_end - data >= SZ64 && data->pcw.ParaType == ParamType_Vertex_Parameter);
+			vd_rc.modtrig.setEnd(out);
+			return data;
 		}
 	}
 	static Ta_Dma* TACALL ta_spriteB_data(Ta_Dma* data,Ta_Dma* data_end)
@@ -303,52 +511,81 @@ case num : {\
 		}
 		else
 		{
-			TA_VertexParam* vp=(TA_VertexParam*)data;
+			// those that follow each other
+			const bool goOn = !settings.platform.isNaomi2();
+			do
+			{
+				TA_VertexParam* vp=(TA_VertexParam*)data;
+				strips::prefetch((const u8 *)data, SZ64 * sizeof(Ta_Dma), vd_rc.verts.end(), 4 * sizeof(Vertex));
 
-			AppendSpriteVertexA(&vp->spr1A);
-			AppendSpriteVertexB(&vp->spr1B);
+				AppendSpriteVertexA(&vp->spr1A);
+				AppendSpriteVertexB(&vp->spr1B);
+				data += SZ64;
+			} while (goOn && data_end - data >= SZ64 && data->pcw.ParaType == ParamType_Vertex_Parameter);
 
-			return data+SZ64;
+			return data;
 		}
 	}
 
-	template <u32 poly_type,u32 poly_size>
-	static Ta_Dma* TACALL ta_poly_data(Ta_Dma* data,Ta_Dma* data_end)
+	// The second 32 bytes of a 64-byte vertex whose first came at the end of the data
+	template <u32 poly_type>
+	static Ta_Dma* TACALL ta_poly_data_rest(Ta_Dma* data, Ta_Dma* data_end)
 	{
-		verify(data < data_end);
+		TaCmd = ta_main;
+		// what the renderer keeps of it: the floating colours
+		if constexpr (strips::Formats[poly_type].colour == strips::Colour::Float)
+		{
+			const f32 *colours = (const f32 *)data;
+			Vertex& vtx = vd_rc.verts.back();
+			(u32&)vtx.col = strips::packColour(colours);
+			(u32&)vtx.spc = strips::packColour(colours + 4);
+		}
+		return data + SZ32;
+	}
 
-					//If SZ64  && 32 bytes
-#define IS_FIST_HALF (poly_size != SZ32 && data == data_end - SZ32)
-
-		if (IS_FIST_HALF)
-			goto fist_half;
-
+	// Strips, until something else or the end of the data
+	template <u32 poly_type,u32 poly_size>
+	static Ta_Dma* TACALL ta_poly_data(Ta_Dma* data, Ta_Dma* data_end)
+	{
+		static_assert(poly_size * sizeof(Ta_Dma) == strips::Formats[poly_type].size);
+		const strips::Faces faces((u32&)FaceBaseColor, (u32&)FaceOffsColor);
+		if ((indexNow || recordNow) && stripStart == vd_rc.verts.size())
+		{
+			const u8 *next = indexNow ? indexRun<poly_type>((const u8 *)data, (const u8 *)data_end, faces)
+					: recordRun<poly_type>((const u8 *)data, (const u8 *)data_end, faces);
+			data = (Ta_Dma *)next;
+			// (inside a strip a whole vertex is one whatever it says)
+			if (data >= data_end || (data->pcw.ParaType != ParamType_Vertex_Parameter
+					&& (stripStart == vd_rc.verts.size() || data_end - data < (ptrdiff_t)poly_size)))
+				return data;
+		}
+		// (Naomi 2 has its own commands among them: ta_main)
+		const bool goOn = !settings.platform.isNaomi2();
 		do
 		{
 			verify(data->pcw.ParaType == ParamType_Vertex_Parameter);
-			ta_handle_poly<poly_type,0>(data, 0);
-			if (data->pcw.EndOfStrip)
-				goto strip_end;
-			data += poly_size;
-		} while (data <= data_end - poly_size);
-			
-		if (IS_FIST_HALF)
-		{
-		fist_half:
-			ta_handle_poly<poly_type,1>(data,0);
-			if (data->pcw.EndOfStrip) EndPolyStrip();
-			TaCmd=ta_handle_poly<poly_type,2>;
-					
-			data+=SZ32;
-		}
-			
-		return data;
+			Vertex *out = vd_rc.verts.end();
+			strips::Range range(vd_rc.fZ_max);
+			bool ended;
+			if (poly_size != SZ32 && data == data_end - SZ32)
+			{
+				// the first half of a vertex: without its colours for now
+				Ta_Dma whole[2] {};
+				whole[0] = *data;
+				strips::readStrip<poly_type>((const u8 *)whole, (const u8 *)(whole + 2), out, range, faces, ended);
+				data += SZ32;
+				TaCmd = ta_poly_data_rest<poly_type>;
+			}
+			else
+				data = (Ta_Dma *)strips::readStrip<poly_type>((const u8 *)data, (const u8 *)data_end, out, range, faces, ended);
+			vd_rc.verts.setEnd(out);
+			vd_rc.fZ_max = range.nearest();
+			suspect |= range.isSuspect();
+			if (ended)
+				endStrip();
+		} while (goOn && data < data_end && data->pcw.ParaType == ParamType_Vertex_Parameter);
 
-strip_end:
-		TaCmd=ta_main;
-		if (data->pcw.EndOfStrip)
-			EndPolyStrip();
-		return data+poly_size;
+		return data;
 	}
 
 	static void TACALL AppendPolyParam2Full(void* vpp)
@@ -388,9 +625,10 @@ strip_end:
 
 	static Ta_Dma* TACALL ta_main(Ta_Dma* data, Ta_Dma* data_end)
 	{
+		const bool naomi2 = settings.platform.isNaomi2();
 		while (data < data_end)
 		{
-			if (settings.platform.isNaomi2() && (data->pcw.full & 0x08000000) != 0)
+			if (naomi2 && (data->pcw.full & 0x08000000) != 0)
 			{
 				DEBUG_LOG(PVR, "Naomi 2 command detected");
 				break;
@@ -503,7 +741,7 @@ strip_end:
 		return data;
 	}
 
-	TAParserTempl();
+	TAParser();
 
 public:
 	static void reset()
@@ -538,11 +776,12 @@ private:
 		PolyParam* d_pp = CurrentPP;
 		if (d_pp == NULL || d_pp->count != 0)
 		{
-			CurrentPPlist->emplace_back();
+			CurrentPPlist->push_back(blank);
 			d_pp = &CurrentPPlist->back();
 			CurrentPP = d_pp;
 		}
-		d_pp->init();
+		else
+			*d_pp = blank;
 		d_pp->first = vd_rc.verts.size();
 
 		d_pp->isp = pp->isp;
@@ -553,19 +792,13 @@ private:
 
 		if (d_pp->pcw.Texture && fetchTextures)
 			d_pp->texture = renderer->GetTexture(d_pp->tsp, d_pp->tcw);
+		startStrips(*d_pp);
 	}
 
 	#define glob_param_bdc(pp) glob_param_bdc_( (TA_PolyParam0*)pp)
 
-	#define poly_float_color_(to,a,r,g,b) \
-		to[Red] = float_to_satu8(r);	\
-		to[Green] = float_to_satu8(g);	\
-		to[Blue] = float_to_satu8(b);	\
-		to[Alpha] = float_to_satu8(a);
-
-
 	#define poly_float_color(to,src) \
-		poly_float_color_(to,pp->src##A,pp->src##R,pp->src##G,pp->src##B)
+		(u32&)to = strips::packColour(&pp->src##A)
 
 	// Poly param handling
 
@@ -640,291 +873,10 @@ private:
 		WARN_LOG(PVR, "AppendPolyParamInvalid");
 	}
 
-	//Poly Strip handling
-	static void EndPolyStrip()
-	{
-		CurrentPP->count = vd_rc.verts.size() - CurrentPP->first;
-
-		if (CurrentPP->count > 0)
-		{
-			CurrentPPlist->push_back(*CurrentPP);
-			CurrentPP = &CurrentPPlist->back();
-			CurrentPP->first = vd_rc.verts.size();
-			CurrentPP->count = 0;
-		}
-	}
-	
 	static inline void update_fz(float z)
 	{
 		if ((s32&)vd_rc.fZ_max<(s32&)z && (s32&)z<0x49800000)
 			vd_rc.fZ_max=z;
-	}
-
-		//Poly Vertex handlers
-		//Append vertex base
-	template<class T>
-	static Vertex* vert_cvt_base_(T* vtx)
-	{
-		f32 invW = vtx->xyz[2];
-		vd_rc.verts.emplace_back();
-		Vertex* cv = &vd_rc.verts.back();
-		cv->x = vtx->xyz[0];
-		cv->y = vtx->xyz[1];
-		cv->z = invW;
-		update_fz(invW);
-		return cv;
-	}
-
-	#define vert_cvt_base Vertex* cv=vert_cvt_base_((TA_Vertex0*)vtx)
-
-		//Resume vertex base (for B part)
-	#define vert_res_base \
-		Vertex* cv = &vd_rc.verts.back();
-
-		//uv 16/32
-	#define vert_uv_32(u_name,v_name) \
-		cv->u = (vtx->u_name);\
-		cv->v = (vtx->v_name);
-
-	#define vert_uv_16(u_name,v_name) \
-		cv->u = f16(vtx->u_name);\
-		cv->v = f16(vtx->v_name);
-
-	// Deadcast: the second volume of two-volume polygons is not kept (Vertex)
-	#define vert_uv1_32(u_name,v_name)
-	#define vert_uv1_16(u_name,v_name)
-
-		//Color conversions
-	#define vert_packed_color_(to,src) \
-		{ \
-		u32 t=src; \
-		to[Blue] = (u8)(t);t>>=8;\
-		to[Green] = (u8)(t);t>>=8;\
-		to[Red] = (u8)(t);t>>=8;\
-		to[Alpha] = (u8)(t);      \
-		}
-
-	#define vert_float_color_(to,a,r,g,b) \
-		to[Red] = float_to_satu8(r); \
-		to[Green] = float_to_satu8(g); \
-		to[Blue] = float_to_satu8(b); \
-		to[Alpha] = float_to_satu8(a);
-
-		//Macros to make thins easier ;)
-	#define vert_packed_color(to,src) \
-		vert_packed_color_(cv->to,vtx->src);
-
-	#define vert_float_color(to,src) \
-		vert_float_color_(cv->to,vtx->src##A,vtx->src##R,vtx->src##G,vtx->src##B)
-
-		//Intensity handling
-
-		//Notes:
-		//Alpha doesn't get intensity
-		//Intensity is clamped before the mul, as well as on face color to work the same as the hardware. [Fixes red dog]
-
-	#define vert_face_base_color(baseint) \
-		{ u32 satint = float_to_satu8(vtx->baseint); \
-		cv->col[Red] = FaceBaseColor[Red] * satint / 256;  \
-		cv->col[Green] = FaceBaseColor[Green] * satint / 256;  \
-		cv->col[Blue] = FaceBaseColor[Blue] * satint / 256;  \
-		cv->col[Alpha] = FaceBaseColor[Alpha]; }
-
-	#define vert_face_offs_color(offsint) \
-		{ u32 satint = float_to_satu8(vtx->offsint); \
-		cv->spc[Red] = FaceOffsColor[Red] * satint / 256;  \
-		cv->spc[Green] = FaceOffsColor[Green] * satint / 256;  \
-		cv->spc[Blue] = FaceOffsColor[Blue] * satint / 256;  \
-		cv->spc[Alpha] = FaceOffsColor[Alpha]; }
-
-	#define vert_face_base_color1(baseint)
-	#define vert_face_offs_color1(offsint)
-
-
-	//(Non-Textured, Packed Color)
-	static void AppendPolyVertex0(TA_Vertex0* vtx)
-	{
-		vert_cvt_base;
-
-		vert_packed_color(col,BaseCol);
-	}
-
-	//(Non-Textured, Floating Color)
-	static void AppendPolyVertex1(TA_Vertex1* vtx)
-	{
-		vert_cvt_base;
-
-		vert_float_color(col,Base);
-	}
-
-	//(Non-Textured, Intensity)
-	static void AppendPolyVertex2(TA_Vertex2* vtx)
-	{
-		vert_cvt_base;
-
-		vert_face_base_color(BaseInt);
-	}
-
-	//(Textured, Packed Color)
-	static void AppendPolyVertex3(TA_Vertex3* vtx)
-	{
-		vert_cvt_base;
-
-		vert_packed_color(col,BaseCol);
-		vert_packed_color(spc,OffsCol);
-
-		vert_uv_32(u,v);
-	}
-
-	//(Textured, Packed Color, 16bit UV)
-	static void AppendPolyVertex4(TA_Vertex4* vtx)
-	{
-		vert_cvt_base;
-
-		vert_packed_color(col,BaseCol);
-		vert_packed_color(spc,OffsCol);
-
-		vert_uv_16(u,v);
-	}
-
-	//(Textured, Floating Color)
-	static void AppendPolyVertex5A(TA_Vertex5A* vtx)
-	{
-		vert_cvt_base;
-
-		//Colors are on B
-
-		vert_uv_32(u,v);
-	}
-
-	static void AppendPolyVertex5B(TA_Vertex5B* vtx)
-	{
-		vert_res_base;
-
-		vert_float_color(col,Base);
-		vert_float_color(spc,Offs);
-	}
-
-	//(Textured, Floating Color, 16bit UV)
-	static void AppendPolyVertex6A(TA_Vertex6A* vtx)
-	{
-		vert_cvt_base;
-
-		//Colors are on B
-
-		vert_uv_16(u,v);
-	}
-
-	static void AppendPolyVertex6B(TA_Vertex6B* vtx)
-	{
-		vert_res_base;
-
-		vert_float_color(col,Base);
-		vert_float_color(spc,Offs);
-	}
-
-	//(Textured, Intensity)
-	static void AppendPolyVertex7(TA_Vertex7* vtx)
-	{
-		vert_cvt_base;
-
-		vert_face_base_color(BaseInt);
-		vert_face_offs_color(OffsInt);
-
-		vert_uv_32(u,v);
-	}
-
-	//(Textured, Intensity, 16bit UV)
-	static void AppendPolyVertex8(TA_Vertex8* vtx)
-	{
-		vert_cvt_base;
-
-		vert_face_base_color(BaseInt);
-		vert_face_offs_color(OffsInt);
-
-		vert_uv_16(u,v);
-
-	}
-
-	//(Non-Textured, Packed Color, with Two Volumes)
-	static void AppendPolyVertex9(TA_Vertex9* vtx)
-	{
-		vert_cvt_base;
-
-		vert_packed_color(col,BaseCol0);
-	}
-
-	//(Non-Textured, Intensity,	with Two Volumes)
-	static void AppendPolyVertex10(TA_Vertex10* vtx)
-	{
-		vert_cvt_base;
-
-		vert_face_base_color(BaseInt0);
-		vert_face_base_color1(BaseInt1);
-	}
-
-	//(Textured, Packed Color,	with Two Volumes)	
-	static void AppendPolyVertex11A(TA_Vertex11A* vtx)
-	{
-		vert_cvt_base;
-
-		vert_packed_color(col,BaseCol0);
-		vert_packed_color(spc,OffsCol0);
-
-		vert_uv_32(u0,v0);
-	}
-
-	static void AppendPolyVertex11B(TA_Vertex11B* vtx)
-	{
-		// Deadcast: the second volume, not kept (Vertex)
-	}
-
-	//(Textured, Packed Color, 16bit UV, with Two Volumes)
-	static void AppendPolyVertex12A(TA_Vertex12A* vtx)
-	{
-		vert_cvt_base;
-
-		vert_packed_color(col,BaseCol0);
-		vert_packed_color(spc,OffsCol0);
-
-		vert_uv_16(u0,v0);
-	}
-
-	static void AppendPolyVertex12B(TA_Vertex12B* vtx)
-	{
-		// Deadcast: the second volume, not kept (Vertex)
-	}
-
-	//(Textured, Intensity,	with Two Volumes)
-	static void AppendPolyVertex13A(TA_Vertex13A* vtx)
-	{
-		vert_cvt_base;
-
-		vert_face_base_color(BaseInt0);
-		vert_face_offs_color(OffsInt0);
-
-		vert_uv_32(u0,v0);
-	}
-
-	static void AppendPolyVertex13B(TA_Vertex13B* vtx)
-	{
-		// Deadcast: the second volume, not kept (Vertex)
-	}
-
-	//(Textured, Intensity, 16bit UV, with Two Volumes)
-	static void AppendPolyVertex14A(TA_Vertex14A* vtx)
-	{
-		vert_cvt_base;
-
-		vert_face_base_color(BaseInt0);
-		vert_face_offs_color(OffsInt0);
-
-		vert_uv_16(u0,v0);
-	}
-
-	static void AppendPolyVertex14B(TA_Vertex14B* vtx)
-	{
-		// Deadcast: the second volume, not kept (Vertex)
 	}
 
 	//Sprites
@@ -935,11 +887,12 @@ private:
 		{
 			if (CurrentPPlist == nullptr)	// wldkickspw
 				return;
-			CurrentPPlist->emplace_back();
+			CurrentPPlist->push_back(blank);
 			d_pp = &CurrentPPlist->back();
 			CurrentPP = d_pp;
 		}
-		d_pp->init();
+		else
+			*d_pp = blank;
 		d_pp->first = vd_rc.verts.size();
 		d_pp->isp = spr->isp;
 		d_pp->tsp = spr->tsp;
@@ -952,13 +905,10 @@ private:
 
 		SFaceBaseColor = spr->BaseCol;
 		SFaceOffsColor = spr->OffsCol;
-        
-        d_pp->isp.CullMode ^= 1;
-	}
 
-	#define append_sprite(indx) \
-		vert_packed_color_(cv[indx].col,SFaceBaseColor)\
-		vert_packed_color_(cv[indx].spc,SFaceOffsColor)
+		d_pp->isp.CullMode ^= 1;
+		startStrips(*d_pp);
+	}
 
 	#define sprite_uv(indx,u_name,v_name) \
 		cv[indx].u = f16(sv->u_name);\
@@ -969,16 +919,15 @@ private:
 	{
 		if (CurrentPP == nullptr)
 			return;
-        CurrentPP->count = 4;
 
-        vd_rc.verts.resize(vd_rc.verts.size() + 4);
-		Vertex *cv = &vd_rc.verts.back() - 3;
+		Vertex *cv = vd_rc.verts.end();
+		vd_rc.verts.setEnd(cv + 4);
 
 		//Fill static stuff
-		append_sprite(0);
-		append_sprite(1);
-		append_sprite(2);
-		append_sprite(3);
+		Vertex vtx {};
+		(u32&)vtx.col = strips::unpackColour(SFaceBaseColor);
+		(u32&)vtx.spc = strips::unpackColour(SFaceOffsColor);
+		cv[0] = cv[1] = cv[2] = cv[3] = vtx;
 
 		cv[2].x=sv->x0;
 		cv[2].y=sv->y0;
@@ -1046,8 +995,7 @@ private:
 	{
 		if (CurrentPP == nullptr)
 			return;
-		vert_res_base;
-		cv-=3;
+		Vertex *cv = &vd_rc.verts.back() - 3;
 
 		cv[1].y=sv->y2;
 		cv[1].z=sv->z2;
@@ -1066,11 +1014,8 @@ private:
 
 		update_fz(cv[0].z);
 
-		CurrentPPlist->push_back(*CurrentPP);
-		PolyParam *d_pp = &CurrentPPlist->back();
-		CurrentPP = d_pp;
-		d_pp->first = vd_rc.verts.size();
-		d_pp->count = 0;
+		suspect = strips::isInfinite(cv[0]) || strips::isInfinite(cv[1]) || strips::isInfinite(cv[2]) || strips::isInfinite(cv[3]);
+		endStrip();
 	}
 
 	// Modifier Volumes Vertex handlers
@@ -1103,8 +1048,9 @@ private:
 	{
 		if (CurrentList != ListType_Opaque_Modifier_Volume && CurrentList != ListType_Translucent_Modifier_Volume)
 			return;
-		vd_rc.modtrig.emplace_back();
-		lmr = &vd_rc.modtrig.back();
+		lmr = vd_rc.modtrig.room(1);
+		*lmr = {};
+		vd_rc.modtrig.setEnd(lmr + 1);
 
 		lmr->x0=mvv->x0;
 		lmr->y0=mvv->y0;
@@ -1132,23 +1078,27 @@ private:
 static void getRegionTileClipping(u32& xmin, u32& xmax, u32& ymin, u32& ymax);
 static void getRegionSettings(int passNumber, RenderPass& pass);
 
-static void parseRenderPass(RenderPass& pass, const RenderPass& previousPass, rend_context& ctx, bool primRestart)
-{
-	const bool perPixel = config::RendererType == RenderType::OpenGL_OIT
-			|| config::RendererType == RenderType::DirectX11_OIT
-			|| config::RendererType == RenderType::Vulkan_OIT;
-	const bool mergeTranslucent = config::PerStripSorting || perPixel;
+static bool fixesBleedingEdges() {
+	return config::RenderResolution > 480 && !config::EmulateFramebuffer && config::FixUpscaleBleedingEdge;
+}
 
-	if (config::RenderResolution > 480 && !config::EmulateFramebuffer && config::FixUpscaleBleedingEdge)
+// indexed: the opaque and punch-through lists are, but for that. trPolys, trStrips: the pass's translucent list
+static void parseRenderPass(RenderPass& pass, const RenderPass& previousPass, rend_context& ctx, bool primRestart, bool indexed,
+		const std::vector<PolyParam>& trPolys, Storage<TranslucentStrip>& trStrips)
+{
+	if (fixesBleedingEdges())
 	{
 		fix_texture_bleeding(ctx.global_param_op, previousPass.op_count, pass.op_count, ctx);
 		fix_texture_bleeding(ctx.global_param_pt, previousPass.pt_count, pass.pt_count, ctx);
-		fix_texture_bleeding(ctx.global_param_tr, previousPass.tr_count, pass.tr_count, ctx);
+		for (const TranslucentStrip *strip = trStrips.data(); strip != trStrips.end(); strip++)
+			fix_texture_bleeding(trPolys[strip->poly], strip->first, strip->count, ctx);
 	}
-	if (primRestart)
+	if (indexed)
+		;
+	else if (primRestart)
 	{
-		makePrimRestartIndex(ctx.global_param_op, previousPass.op_count, pass.op_count, true, ctx);
-		makePrimRestartIndex(ctx.global_param_pt, previousPass.pt_count, pass.pt_count, true, ctx);
+		pass.op_count = makePrimRestartIndex(ctx.global_param_op, previousPass.op_count, pass.op_count, true, ctx);
+		pass.pt_count = makePrimRestartIndex(ctx.global_param_pt, previousPass.pt_count, pass.pt_count, true, ctx);
 	}
 	else
 	{
@@ -1156,29 +1106,7 @@ static void parseRenderPass(RenderPass& pass, const RenderPass& previousPass, re
 		makeIndex(ctx.global_param_pt, previousPass.pt_count, pass.pt_count, true, ctx);
 	}
 	pass.sorted_tr_count = previousPass.sorted_tr_count;
-	if (pass.autosort && !perPixel)
-	{
-		if (config::PerStripSorting)
-		{
-			sortPolyParams(ctx.global_param_tr, previousPass.tr_count, pass.tr_count, ctx);
-			markSolidTranslucent(ctx.global_param_tr, previousPass.tr_count, pass.tr_count, ctx);
-		}
-		else
-			sortTriangles(ctx, pass, previousPass);
-	}
-	// sortTriangles already created the index
-	if (!pass.autosort || perPixel || config::PerStripSorting)
-	{
-		// translucent polygons that share no pixel grouped by state, then merged along the groups (ta_util.cpp): with
-		// primitive restart only, and exact only while a polygon draws inside the screen box of its vertices, which
-		// native depth interpolation breaks
-		const u8 *joins = !perPixel && primRestart && !config::NativeDepthInterpolation
-				? regroupTranslucent(ctx.global_param_tr, previousPass.tr_count, pass.tr_count, mergeTranslucent, ctx) : nullptr;
-		if (primRestart)
-			makePrimRestartIndex(ctx.global_param_tr, previousPass.tr_count, pass.tr_count, mergeTranslucent, ctx, joins);
-		else
-			makeIndex(ctx.global_param_tr, previousPass.tr_count, pass.tr_count, mergeTranslucent, ctx);
-	}
+	buildTranslucent(ctx, pass, previousPass, trPolys, trStrips, primRestart);
 }
 
 void setTileClipping(rend_context& ctx)
@@ -1203,6 +1131,10 @@ static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
 	if (bgpp->pcw.Texture && BaseTAParser::fetchTextures)
 		bgpp->texture = renderer->GetTexture(bgpp->tsp, bgpp->tcw);
 
+	const bool indexStrips = primRestart && !fixesBleedingEdges();
+	if (indexStrips)
+		BaseTAParser::indexBackground();
+
 	TA_context *childCtx = ctx;
 	int pass = 0;
 	RenderPass previousPass{};
@@ -1211,6 +1143,7 @@ static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
 	{
 		Ta_Dma* ta_data = (Ta_Dma *)childCtx->getTADataBegin();
 		Ta_Dma* ta_data_end = (Ta_Dma *)childCtx->getTADataEnd();
+		BaseTAParser::startPass((u8 *)ta_data_end - (u8 *)ta_data, pass == 0, indexStrips);
 
 		while (ta_data < ta_data_end)
 			try {
@@ -1220,7 +1153,7 @@ static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
 			}
 
 		// Disable blending for opaque polys of the first pass
-		if (pass == 0)
+		if (pass == 0 && !indexStrips)
 		{
 			for (PolyParam& pp : vd_rc.global_param_op) {
 				pp.tsp.DstInstr = 0;
@@ -1230,7 +1163,7 @@ static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
 
 		bool empty_pass = vd_rc.global_param_op.size() == (pass == 0 ? 0u : (int)vd_rc.render_passes.back().op_count)
 				&& vd_rc.global_param_pt.size() == (pass == 0 ? 0u : (int)vd_rc.render_passes.back().pt_count)
-				&& vd_rc.global_param_tr.size() == (pass == 0 ? 0u : (int)vd_rc.render_passes.back().tr_count);
+				&& BaseTAParser::noTranslucent();
 
 		if (pass == 0 || !empty_pass)
 		{
@@ -1244,13 +1177,14 @@ static void ta_parse_vdrc(TA_context* ctx, bool primRestart)
 			render_pass.mvo_count = vd_rc.global_param_mvo.size();
 			render_pass.mvo_tr_count = vd_rc.global_param_mvo_tr.size();
 
-			parseRenderPass(render_pass, previousPass, vd_rc, primRestart);
+			parseRenderPass(render_pass, previousPass, vd_rc, primRestart, indexStrips, BaseTAParser::trPolys, BaseTAParser::trStrips);
 			previousPass = render_pass;
 		}
 		childCtx = childCtx->nextContext;
 		pass++;
 	}
 
+	BaseTAParser::endPasses();
 	vd_ctx = nullptr;
 }
 
@@ -1281,9 +1215,39 @@ static void ta_parse_naomi2(TA_context* ctx, bool primRestart)
 	ctx->rend.newRenderPass();
 	RenderPass previousPass{};
 
+	// Naomi 2's come as polygons of one strip each (ta_add_poly, or BaseTAParser::endStrip)
+	std::vector<PolyParam>& translucent = ctx->rend.global_param_tr;
+	const std::vector<PolyParam> all(std::move(translucent));
+	translucent.clear();
+	std::vector<PolyParam> polys;
+	Storage<TranslucentStrip> strips;
+
 	for (RenderPass& pass : ctx->rend.render_passes)
 	{
-		parseRenderPass(pass, previousPass, ctx->rend, primRestart);
+		polys.assign(all.begin() + previousPass.tr_count, all.begin() + pass.tr_count);
+		strips.clear();
+		TranslucentStrip *strip = strips.room(polys.size() + 1);
+		for (const PolyParam& pp : polys)
+		{
+			*strip = {};
+			strip->first = pp.first;
+			strip->count = pp.count;
+			strip->poly = &pp - polys.data();
+			strip->suspect = pp.suspect && !pp.isNaomi2();
+			strips::measure(*strip, ctx->rend.verts.data());
+			strip++;
+		}
+		strips.setEnd(strip);
+		const u32 end = pass.tr_count;
+		parseRenderPass(pass, previousPass, ctx->rend, primRestart, false, polys, strips);
+		if (end != all.size())
+		{
+			// the counts of the passes to come go by where they were
+			PolyParam none;
+			none.init();
+			translucent.resize(end, none);
+			pass.tr_count = end;
+		}
 		// Disable blending for opaque polys of the first pass
 		if (&pass == &ctx->rend.render_passes[0])
 		{
@@ -1306,6 +1270,7 @@ void ta_parse(TA_context *ctx, bool primRestart, bool fetchTextures)
 		try {
 			ta_parse_vdrc(ctx, primRestart);
 		} catch (...) {
+			BaseTAParser::endPasses();
 			BaseTAParser::fetchTextures = true;
 			throw;
 		}
@@ -1380,6 +1345,7 @@ void ta_add_poly(const PolyParam& pp)
 	n2CurrentPP = &BaseTAParser::CurrentPPlist->back();
 	n2CurrentPP->first = ta_ctx->rend.verts.size();
 	n2CurrentPP->count = 0;
+	n2CurrentPP->suspect = true;
 	n2CurrentPP->tileclip = BaseTAParser::getTileClip();
 	setDefaultMatrices();
 	if (n2CurrentPP->mvMatrix == -1)
@@ -1455,6 +1421,7 @@ u32 ta_add_ta_data(u32 *data, u32 size)
 {
 	verify(vd_ctx == nullptr);
 	vd_ctx = ta_ctx;
+	BaseTAParser::reserve(size);
 	BaseTAParser::fetchTextures = false;
 
 	Ta_Dma *ta_data = (Ta_Dma *)data;
@@ -1501,15 +1468,12 @@ void ta_set_list_type(u32 listType)
 
 void ta_parse_reset()
 {
-	using TAParser = TAParserTempl<>;
-
 	TAParser::reset();
 }
 
 //decode a vertex in the native pvr format
 //used for bg poly
-template<int Red, int Green, int Blue, int Alpha>
-void decode_pvr_vertex(u32 base, u32 ptr, Vertex* cv)
+static void decode_pvr_vertex(u32 base, u32 ptr, Vertex* cv)
 {
 	//ISP
 	//TSP
@@ -1551,35 +1515,15 @@ void decode_pvr_vertex(u32 base, u32 ptr, Vertex* cv)
 	//Color
 	u32 col = pvr_read32p<u32>(ptr);
 	ptr += 4;
-	vert_packed_color_(cv->col, col);
+	(u32&)cv->col = strips::unpackColour(col);
 	if (isp.Offset)
 	{
 		//Intensity color (can be missing too ;p)
 		u32 col = pvr_read32p<u32>(ptr);
 		ptr += 4;
-		vert_packed_color_(cv->spc, col);
+		(u32&)cv->spc = strips::unpackColour(col);
 	}
 }
-
-static u8 float_to_satu8_math(float val)
-{
-	return (u8)(val == val ? std::min(1.f, std::max(0.f, val)) * 255.f : 255.f);
-}
-
-static void vtxdec_init()
-{
-	/*
-		0x3b80 ~ 0x3f80 -> actual useful range. Rest is clamping to 0 or 255 ~
-	*/
-
-	for (u32 i = 0; i < std::size(f32_su8_tbl); i++)
-	{
-		u32 fr = i << 16;
-		
-		f32_su8_tbl[i] = float_to_satu8_math((f32&)fr);
-	}
-}
-static OnLoad ol_vtxdec(&vtxdec_init);
 
 void FillBGP(TA_context* ctx)
 {
@@ -1618,7 +1562,7 @@ void FillBGP(TA_context* ctx)
 
 	for (int i = 0; i < 3; i++)
 	{
-		decode_pvr_vertex<0, 1, 2, 3>(strip_base, vertex_ptr, &cv[i]);
+		decode_pvr_vertex(strip_base, vertex_ptr, &cv[i]);
 		vertex_ptr += strip_vs;
 	}
 

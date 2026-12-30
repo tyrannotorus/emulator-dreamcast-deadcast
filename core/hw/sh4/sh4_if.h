@@ -122,6 +122,7 @@ struct alignas(32) SQBuffer {
 };
 
 void setSqwHandler();
+void sqwAreaWritten();
 // Deadcast: which 1 MB regions of the store queues' area feed the TA's polygon FIFO, the handler and the
 // remap as they are: the dynarec flushes those itself (rec_arm64.cpp). 64 bytes in the context's
 // spare room (Sh4Context::jitSave). Updated by setSqwHandler, as sq_remap changes and as the CPU starts.
@@ -250,8 +251,14 @@ static_assert(FPCB_SIZE == 1u << FPCB_BITS, "fpcb indexed by a pc's bits 1-24");
 #endif
 struct Sh4RCB
 {
+#if HOST_CPU == CPU_ARM
 	void* fpcb[FPCB_SIZE];
 	u8 _pad[FPCB_PAD - sizeof(Sh4Context)];
+#else
+	// Deadcast: the table right up to the context: a block's exit finds a pc's entry counting back from it. They share a page
+	u8 _pad[FPCB_PAD - sizeof(Sh4Context)];
+	void* fpcb[FPCB_SIZE];
+#endif
 	Sh4Context cntx;
 };
 static_assert((sizeof(Sh4RCB) % MAX_PAGE_SIZE) == 0, "sizeof(Sh4RCB) not multiple of MAX_PAGE_SIZE");

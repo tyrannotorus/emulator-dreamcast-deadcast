@@ -75,6 +75,29 @@ public:
 	RegAlloc() = default;
 	virtual ~RegAlloc() = default;
 
+	// Deadcast: an integer register kept from being allocated until released, if it is free
+	bool Reserve(nreg_t host_reg)
+	{
+		const auto it = std::find(host_gregs.begin(), host_gregs.end(), host_reg);
+		if (it == host_gregs.end())
+			return false;
+		host_gregs.erase(it);
+		return true;
+	}
+	void Release(nreg_t host_reg) {
+		host_gregs.push_front(host_reg);
+	}
+	// Deadcast: whether the same registers are allocated, and free, as in another state of the same block
+	bool SameAs(const RegAlloc& other) const
+	{
+		return host_gregs == other.host_gregs && host_fregs == other.host_fregs
+				&& std::equal(reg_alloced.begin(), reg_alloced.end(), other.reg_alloced.begin(), other.reg_alloced.end(),
+						[](const auto& a, const auto& b) {
+							return a.first == b.first && a.second.host_reg == b.second.host_reg
+									&& a.second.write_back == b.second.write_back && a.second.dirty == b.second.dirty;
+						});
+	}
+
 	void DoAlloc(RuntimeBlockInfo* block, const nreg_t* regs_avail, const nregf_t* regsf_avail)
 	{
 		this->block = block;
@@ -102,6 +125,8 @@ public:
 			const shil_opcode& op = block->oplist[i];
 			if (op.op == shop_ifb || op.op == shop_sync_sr || op.op == shop_sync_fpscr)
 				break;
+			if (op.op == shop_div1)		// sets Q in the context
+				written.push_back(reg_sr_status);
 			for (const shil_param *param : { &op.rs1, &op.rs2, &op.rs3 })
 			{
 				if (!param->is_reg() || param->count() > MaxVecSize)
@@ -160,6 +185,9 @@ public:
 			for (int i = reg_r0_Bank; i <= reg_r7_Bank; i++)
 				FlushReg((Sh4RegType)i, true);
 		}
+		// Deadcast: div1 has Q and M in the context, and sets Q there
+		else if (op->op == shop_div1)
+			FlushReg(reg_sr_status, true);
 		else if (op->op == shop_sync_fpscr)
 		{
 			FlushReg(reg_fpscr, true);

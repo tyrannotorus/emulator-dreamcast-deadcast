@@ -16,12 +16,14 @@ CCNRegisters ccn;
 template<u32 idx>
 void CCN_QACR_write(u32 addr, u32 value)
 {
+	// Deadcast: QACR0 alone sets where the store queues go
 	if (idx == 0)
+	{
 		CCN_QACR0.reg_data = value & 0x1c;
+		sqwAreaWritten();
+	}
 	else
 		CCN_QACR1.reg_data = value & 0x1c;
-
-	setSqwHandler();
 }
 
 static void CCN_PTEH_write(u32 addr, u32 value)

@@ -1,3 +1,5 @@
+// From Flycast, changed for Deadcast by tyrannotorus since 2026-12-27: https://github.com/tyrannotorus/emulator-dreamcast-deadcast
+// Changes: Copyright 2026 tyrannotorus
 /*
 	PowerVR interface to plugins
 	Handles YUV conversion (slow and ugly -- but hey it works ...)
@@ -10,6 +12,8 @@
 #include "hw/holly/sb.h"
 #include "hw/holly/holly_intc.h"
 #include "serialize.h"
+
+#include <arm_neon.h>
 
 static u32 pvr_map32(u32 offset32);
 
@@ -47,52 +51,34 @@ void YUV_init()
 	YUV_index = 0;
 }
 
-static void YUV_Block8x8(const u8* inuv, const u8* iny, u8* out)
-{
-	u8* line_out_0=out+0;
-	u8* line_out_1=out+YUV_x_size*2;
-
-	for (int y=0;y<8;y+=2)
-	{
-		for (int x=0;x<8;x+=2)
-		{
-			u8 u=inuv[0];
-			u8 v=inuv[64];
-
-			line_out_0[0]=u;
-			line_out_0[1]=iny[0];
-			line_out_0[2]=v;
-			line_out_0[3]=iny[1];
-
-			line_out_1[0]=u;
-			line_out_1[1]=iny[8+0];
-			line_out_1[2]=v;
-			line_out_1[3]=iny[8+1];
-
-			inuv+=1;
-			iny+=2;
-
-			line_out_0+=4;
-			line_out_1+=4;
-		}
-		iny+=8;
-		inuv+=4;
-
-		line_out_0+=YUV_x_size*4-8*2;
-		line_out_1+=YUV_x_size*4-8*2;
-	}
-}
-
+// A macro block's 16 x 16 texels: U and V, 8 x 8 each, then Y in four 8 x 8 blocks. Made into lines of U Y V Y,
+// two at a time with the same U and V.
 static void YUV_Block384(const u8 *in, u8 *out)
 {
-	const u8 *inuv = in;
-	const u8 *iny = in + 128;
-	u8* p_out = out;
-
-	YUV_Block8x8(inuv+ 0,iny+  0,p_out);                    //(0,0)
-	YUV_Block8x8(inuv+ 4,iny+64,p_out+8*2);                 //(8,0)
-	YUV_Block8x8(inuv+32,iny+128,p_out+YUV_x_size*8*2);     //(0,8)
-	YUV_Block8x8(inuv+36,iny+192,p_out+YUV_x_size*8*2+8*2); //(8,8)
+	const size_t pitch = YUV_x_size * 2;
+	const u8 *uv = in;
+	const u8 *y = in + 128;
+	for (int half = 0; half < 2; half++)
+	{
+		for (int i = 0; i < 4; i++)
+		{
+			// two lines of the left block and of the right one
+			const uint8x16_t left = vld1q_u8(y);
+			const uint8x16_t right = vld1q_u8(y + 64);
+			const uint8x16_t chroma = vcombine_u8(vld1_u8(uv), vld1_u8(uv + 64));
+			const uint8x16_t uvuv = vzip1q_u8(chroma, vextq_u8(chroma, chroma, 8));
+			const uint8x16_t line0 = vreinterpretq_u8_u64(vzip1q_u64(vreinterpretq_u64_u8(left), vreinterpretq_u64_u8(right)));
+			const uint8x16_t line1 = vreinterpretq_u8_u64(vzip2q_u64(vreinterpretq_u64_u8(left), vreinterpretq_u64_u8(right)));
+			vst1q_u8(out, vzip1q_u8(uvuv, line0));
+			vst1q_u8(out + 16, vzip2q_u8(uvuv, line0));
+			vst1q_u8(out + pitch, vzip1q_u8(uvuv, line1));
+			vst1q_u8(out + pitch + 16, vzip2q_u8(uvuv, line1));
+			uv += 8;
+			y += 16;
+			out += pitch * 2;
+		}
+		y += 64;
+	}
 }
 
 static void YUV_ConvertMacroBlock(const u8 *datap)
@@ -276,8 +262,14 @@ void DYNACALL TAWriteSQ(u32 address, const SQBuffer *sqb)
 		else
 		{
 			// 32b path
-			for (u32 i = 0; i < sizeof(SQBuffer); i += 4)
-				pvr_write32p<u32>(address_w + i, *(const u32 *)&sq->data[i]);
+			// the 8 words go to every other word: one bank of two
+			const u32 vaddr = address_w & VRAM_MASK;
+			if (vaddr + sizeof(SQBuffer) > fb_watch_addr_start && vaddr < fb_watch_addr_end)
+				fb_dirty = true;
+			const u32 *words = (const u32 *)sq->data;
+			u32 *dest = (u32 *)&vram[pvr_map32(address_w)];
+			for (u32 i = 0; i < sizeof(SQBuffer) / 4; i++)
+				dest[i * 2] = words[i];
 		}
 	}
 }

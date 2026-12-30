@@ -29,7 +29,6 @@
 #include <map>
 #include <memory>
 #include <string>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -202,7 +201,7 @@ class TextureCache final : public BaseTextureCache<Texture>
 {
 public:
 	TextureCache() {
-		Texture::SetDirectXColorOrder(false);
+		Texture::refreshPalettes();
 	}
 	void SetCurrentIndex(int index)
 	{
@@ -212,34 +211,38 @@ public:
 			std::for_each(inFlightTextures[currentIndex].begin(), inFlightTextures[currentIndex].end(),
 				[](Texture *texture) { texture->readOnlyImageView = vk::ImageView(); });
 		currentIndex = index;
-		EmptyTrash(inFlightTextures);
+		verify(currentIndex < 32);	// Texture::inFlight's bits
+		if (inFlightTextures.size() < currentIndex + 1)
+			inFlightTextures.resize(currentIndex + 1);
+		empty(currentIndex);
 	}
 
 	// Checks whether a given texture is in use by a previous frame, including the current one if previous is false
 	bool IsInFlight(Texture *texture, bool previous)
 	{
-		for (u32 i = 0; i < inFlightTextures.size(); i++)
-			if ((!previous || i != currentIndex)
-					&& inFlightTextures[i].find(texture) != inFlightTextures[i].end())
-				return true;
-		return false;
+		return (texture->inFlight & (previous ? ~(1u << currentIndex) : ~0u)) != 0;
 	}
 
 	void SetInFlight(Texture *texture)
 	{
-		inFlightTextures[currentIndex].insert(texture);
+		if (texture->inFlight & (1u << currentIndex))
+			return;
+		texture->inFlight |= 1u << currentIndex;
+		inFlightTextures[currentIndex].push_back(texture);
 	}
 
 	void Cleanup();
+	// A texture's dirty was set to a frame long gone: Cleanup looks at once
+	void cleanupDue() { nextCleanup = 0; }
 
 	void Clear()
 	{
 		VulkanContext *context = VulkanContext::Instance();
-		for (auto& set : inFlightTextures)
+		for (u32 i = 0; i < inFlightTextures.size(); i++)
 		{
-			for (Texture *tex : set)
+			for (Texture *tex : inFlightTextures[i])
 				tex->deferDeleteResource(context);
-			set.clear();
+			empty(i);
 		}
 		BaseTextureCache::Clear();
 	}
@@ -247,21 +250,28 @@ public:
 private:
 	bool clearTexture(Texture *tex)
 	{
-		for (auto& set : inFlightTextures)
-			set.erase(tex);
+		for (u32 i = 0; i < inFlightTextures.size(); i++)
+			if (tex->inFlight & (1u << i))
+			{
+				auto& list = inFlightTextures[i];
+				*std::find(list.begin(), list.end(), tex) = list.back();
+				list.pop_back();
+			}
+		tex->inFlight = 0;
 
 		return tex->Delete();
 	}
 
-	template<typename T>
-	void EmptyTrash(T& v)
+	void empty(u32 index)
 	{
-		if (v.size() < currentIndex + 1)
-			v.resize(currentIndex + 1);
-		else
-			v[currentIndex].clear();
+		for (Texture *tex : inFlightTextures[index])
+			tex->inFlight &= ~(1u << index);
+		inFlightTextures[index].clear();
 	}
 
-	std::vector<std::unordered_set<Texture *>> inFlightTextures;
+	std::vector<std::vector<Texture *>> inFlightTextures;	// each texture once: its bit in Texture::inFlight
 	u32 currentIndex = ~0;
+	// Deadcast: the frame at which a texture can next be old enough for Cleanup, and the frame that was found at
+	u32 nextCleanup = 0;
+	u32 cleanupFrame = 0;
 };

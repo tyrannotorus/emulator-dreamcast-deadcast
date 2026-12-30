@@ -212,6 +212,13 @@ protected:
 
 	vk::Rect2D baseScissor;
 	vk::Rect2D currentScissor;
+	// Deadcast: SetTileClip's last, until SetBaseScissor: most polygons have the one before's
+	struct {
+		bool known = false;
+		u32 val;
+		TileClipping mode;
+		vk::Rect2D rect;
+	} tileClip;
 	TransformMatrix matrices;
 	CommandPool *commandPool = nullptr;
 	std::vector<std::unique_ptr<BufferData>> mainBuffers;
@@ -294,6 +301,14 @@ private:
 	// Deadcast: for the H700's driver (VulkanContext::IndexRangeHint), the range of the vertices that the indexed draw
 	// recorded next names, from the frame's own indices (cached memory; the index buffer holds a copy of them, bound
 	// once a frame): the driver otherwise reads them back from the buffer, uncached, ~95 ns an index
+	void hintIndexRange(const vk::CommandBuffer& cmdBuffer, const PolyParam& poly, u32 first, u32 count) const
+	{
+		if (indexRangeHint != nullptr && first == poly.first && count == poly.count && poly.lowest <= poly.highest)
+			// noted as the index was made
+			indexRangeHint((VkCommandBuffer)cmdBuffer, first, count, poly.lowest, poly.highest);
+		else
+			hintIndexRange(cmdBuffer, first, count);
+	}
 	void hintIndexRange(const vk::CommandBuffer& cmdBuffer, u32 first, u32 count) const
 	{
 		if (indexRangeHint == nullptr || first + count > rendContext->idx.size())
