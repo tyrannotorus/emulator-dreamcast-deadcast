@@ -102,6 +102,7 @@ struct State
 	bool connected = false;
 	std::string biosFile;			// the missing BIOS page: the file it asks for
 	bool startingTwoPlayers = false;	// the start page says so
+	bool notice = false;			// the shader notice waits for A
 	bool switching = false;			// the other core chosen
 };
 State st;
@@ -889,6 +890,17 @@ void endStart()
 	st.startingTwoPlayers = false;
 }
 
+void showShaderNotice()
+{
+	st.notice = true;
+	ui::notice("First-time shader compilation may cause stutter. Compiled shaders are saved for re-use.", [] {
+		os_UpdateInputState();
+		// no game any more: Deadcast is quitting
+		return st.notice && !settings.content.path.empty() ? ui::Button::None : ui::Button::A;
+	});
+	st.notice = false;
+}
+
 bool open()
 {
 	if (ui::isOpen())
@@ -944,7 +956,7 @@ void openHostedControls()
 
 bool isOpen()
 {
-	return ui::isOpen();
+	return ui::isOpen() || st.notice;
 }
 
 bool switching()
@@ -954,6 +966,12 @@ bool switching()
 
 void button(u32 code, bool pressed)
 {
+	if (st.notice)
+	{
+		if (pressed && menuButton(code) == ui::Button::A)
+			st.notice = false;
+		return;
+	}
 	if (!ui::isOpen())
 		return;
 	if (pressed && st.awaiting != EMU_BTN_NONE)

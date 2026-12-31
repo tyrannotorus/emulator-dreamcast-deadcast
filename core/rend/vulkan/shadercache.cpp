@@ -227,6 +227,7 @@ void ShaderCache::open(const std::string& file)
 	std::unique_lock<std::shared_mutex> lock(mutex);
 	cache = std::move(read);
 	path = file;
+	fileRead = !data.empty();
 	savedSize = device.getPipelineCacheData(*cache).size();
 	NOTICE_LOG(RENDERER, "Deadcast: shader cache %s, %zu bytes", file.c_str(), data.size());
 }
@@ -288,6 +289,12 @@ bool ShaderCache::isOpen() const
 	return !path.empty();
 }
 
+bool ShaderCache::noneSaved() const
+{
+	std::shared_lock<std::shared_mutex> lock(mutex);
+	return !path.empty() && !fileRead;
+}
+
 vk::UniquePipeline ShaderCache::createGraphicsPipeline(const vk::GraphicsPipelineCreateInfo& info)
 {
 	std::shared_lock<std::shared_mutex> lock(mutex);
@@ -335,6 +342,12 @@ bool available()
 {
 	VulkanContext *c = context();
 	return c != nullptr && c->GetShaderCache().isOpen();
+}
+
+bool noneSaved()
+{
+	VulkanContext *c = context();
+	return c != nullptr && c->GetShaderCache().noneSaved();
 }
 
 }

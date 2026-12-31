@@ -34,6 +34,7 @@
 #include "deadcast/menu.h"
 #include "deadcast/netplay.h"
 #include "deadcast/osd.h"
+#include "deadcast/shaders.h"
 
 #include <stb_image_write.h>
 
@@ -281,6 +282,8 @@ void gui_display_ui()
 				}
 				else
 				{
+					if (deadcast::shaders::noneSaved())
+						deadcast::menu::showShaderNotice();
 					deadcast::menu::endStart();
 					gui_setState(GuiState::Closed);
 					emu.start();

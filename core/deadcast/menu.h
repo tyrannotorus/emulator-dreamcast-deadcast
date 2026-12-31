@@ -54,6 +54,8 @@ void showStartError(const std::string& what);
 // there too (then endStart()); false if no start page is up.
 bool showStartTwoPlayers();
 void endStart();
+// Over the start page, the game loaded: a word about the stutter of compiling its shaders, until A (or Deadcast quits).
+void showShaderNotice();
 // Instead of the start page: which BIOS file is missing and where it goes, until A or B (then
 // frame() returns Quit). false without a screen for it.
 bool showBiosMissing(const std::string& file);
