@@ -101,6 +101,10 @@ public:
 		indexing = indexStrips;
 		joined = false;
 		startIndexing();
+		// a list still open goes on after the vertices placed for the pass before (buildTranslucent)
+		stripStart = vd_rc.verts.size();
+		if (CurrentPP != nullptr && CurrentPP->count == 0)
+			CurrentPP->first = stripStart;
 	}
 
 	// Room for the vertices of so many bytes: sprites have the most for their size, 4 in 64

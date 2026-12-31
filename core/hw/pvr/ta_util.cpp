@@ -23,6 +23,7 @@
 #include "pvr_mem.h"
 #include "rend/TexCache.h"
 #include "cfg/option.h"
+#include "deadcast/device.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -936,13 +937,32 @@ static void fill(PolyParam& pp, const PolyParam& poly, const TranslucentStrip& s
 	memcpy(&pp.zvZ, &z, sizeof(z));
 }
 
+// The strip's vertices once more, at the end of the context's. Returns the first of them
+static u32 placeVertices(rend_context& ctx, const TranslucentStrip& s)
+{
+	const u32 first = ctx.verts.size();
+	Vertex * const out = ctx.verts.room(s.count);
+	std::copy_n(&ctx.verts[s.first], s.count, out);
+	ctx.verts.setEnd(out + s.count);
+	if (!ctx.normals.empty())
+	{
+		// Naomi 2: a normal for each vertex
+		ctx.normals.resize(ctx.verts.size());
+		std::copy_n(&ctx.normals[s.first], s.count, &ctx.normals[first]);
+	}
+	return first;
+}
+
 // The strips grouped, each group with its index in one polygon at the end of the context's list.
+// The strips of a group come from anywhere in the list, and the H700's GPU shades every vertex between the lowest and the
+// highest a draw names (Drawer::hintIndexRange): their vertices are placed side by side, so that those are the group's own.
 // merge: strips drawn the same way that follow each other are merged, wherever they are on the screen
 static void groupStrips(rend_context& ctx, const std::vector<PolyParam>& polys, const Storage<TranslucentStrip>& strips, bool merge, bool sorted)
 {
 	constexpr int MaxLookBack = 64;
 	constexpr u32 Spare = 4;	// read four at a time, from the last down
 	constexpr u32 None = ~0u;
+	const bool placing = deadcast::device::h700();
 	const u32 n = order.size();
 	const u32 stride = n + Spare;
 
@@ -1031,7 +1051,8 @@ static void groupStrips(rend_context& ctx, const std::vector<PolyParam>& polys, 
 	std::vector<PolyParam>& list = ctx.global_param_tr;
 	const size_t before = list.size();
 	PolyParam *poly = nullptr;
-	const auto put = [&](const TranslucentStrip& s, bool join) {
+	// first: where the strip's vertices are
+	const auto put = [&](const TranslucentStrip& s, u32 first, bool join) {
 		const PolyParam& own = polys[s.poly];
 		u32 * const begin = ctx.idx.room(strips::indexSize(s.count));
 		u32 *out = begin;
@@ -1060,15 +1081,15 @@ static void groupStrips(rend_context& ctx, const std::vector<PolyParam>& polys, 
 		{
 			if (s.count != 0)
 			{
-				out = strips::indexWhole(out, s.first, s.count, twice);
-				poly->lowest = std::min(poly->lowest, s.first);
-				poly->highest = std::max(poly->highest, s.first + s.count - 1);
+				out = strips::indexWhole(out, first, s.count, twice);
+				poly->lowest = std::min(poly->lowest, first);
+				poly->highest = std::max(poly->highest, first + s.count - 1);
 			}
 		}
 		else
 		{
 			const u32 * const strip = out;
-			out = strips::indexStrip(out, ctx, s.first, s.count, true, own.isp.CullMode, twice);
+			out = strips::indexStrip(out, ctx, first, s.count, true, own.isp.CullMode, twice);
 			poly->addVertices(strip, out);
 		}
 		poly->count += out - begin;
@@ -1076,11 +1097,17 @@ static void groupStrips(rend_context& ctx, const std::vector<PolyParam>& polys, 
 	};
 	if (!merge && !moved)
 		for (u32 k = 0; k < n; k++)
-			put(strips[order[k]], false);
+			put(strips[order[k]], strips[order[k]].first, false);
 	else
 		for (int g = 0; g < groups; g++)
+		{
+			const bool placed = placing && next[groupFirst[g]] != None;
 			for (u32 k = groupFirst[g]; k != None; k = next[k])
-				put(strips[order[k]], k != groupFirst[g]);
+			{
+				const TranslucentStrip& s = strips[order[k]];
+				put(s, placed ? placeVertices(ctx, s) : s.first, k != groupFirst[g]);
+			}
+		}
 	if (list.size() != before && poly->count == 0)
 		list.pop_back();
 }
