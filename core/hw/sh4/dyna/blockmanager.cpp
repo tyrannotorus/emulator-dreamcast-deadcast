@@ -45,6 +45,7 @@ bool *unprotected_pages;
 static std::set<RuntimeBlockInfo*> *blocks_per_page;
 
 static bm_Map blkmap;
+u64 bm_codeBits[RAM_SIZE_MAX / 64];
 // Stats
 u32 protected_blocks;
 u32 unprotected_blocks;
@@ -58,35 +59,18 @@ u32 unprotected_blocks;
 namespace
 {
 std::unordered_set<u32> dataWords;		// RAM words written as data next to code
-// RAM page -> a bit for each byte a protected block was compiled from or read into a constant (bm_CodeWrite's test)
-std::vector<std::unique_ptr<u64[]>> codeBits;
 
 void markCodeBytes(u32 offset, u32 size)
 {
 	offset &= RAM_MASK;
-	while (size > 0)
-	{
-		const u32 page = offset / PAGE_SIZE;
-		const u32 from = offset % PAGE_SIZE;
-		const u32 n = std::min(size, (u32)PAGE_SIZE - from);
-		std::unique_ptr<u64[]>& bits = codeBits[page];
-		if (!bits)
-			bits.reset(new u64[PAGE_SIZE / 64]());
-		for (u32 i = from; i < from + n; i++)
-			bits[i / 64] |= 1ull << (i % 64);
-		offset += n;
-		size -= n;
-	}
+	for (u32 i = offset; i < offset + size; i++)
+		bm_codeBits[i / 64] |= 1ull << (i % 64);
 }
 
-// within one page
 bool codeBytes(u32 offset, u32 size)
 {
-	const std::unique_ptr<u64[]>& bits = codeBits[offset / PAGE_SIZE];
-	if (!bits)
-		return false;
-	for (u32 i = offset % PAGE_SIZE; i < offset % PAGE_SIZE + size; i++)
-		if ((bits[i / 64] >> (i % 64)) & 1)
+	for (u32 i = offset; i < offset + size; i++)
+		if ((bm_codeBits[i / 64] >> (i % 64)) & 1)
 			return true;
 	return false;
 }
@@ -94,10 +78,8 @@ bool codeBytes(u32 offset, u32 size)
 // the same bytes, no longer any block's
 void clearCodeBytes(u32 offset, u32 size)
 {
-	const std::unique_ptr<u64[]>& bits = codeBits[offset / PAGE_SIZE];
-	if (bits)
-		for (u32 i = offset % PAGE_SIZE; i < offset % PAGE_SIZE + size; i++)
-			bits[i / 64] &= ~(1ull << (i % 64));
+	for (u32 i = offset; i < offset + size; i++)
+		bm_codeBits[i / 64] &= ~(1ull << (i % 64));
 }
 }
 
@@ -586,8 +568,7 @@ void bm_ResetCache()
 
 	for (size_t i = 0; i < pageCount; i++)
 		blocks_per_page[i].clear();
-	for (auto& bits : codeBits)
-		bits.reset();
+	memset(bm_codeBits, 0, sizeof(bm_codeBits));
 
 	memset(unprotected_pages, 0, pageCount);
 	dataWords.clear();
@@ -629,7 +610,6 @@ void bm_Init()
 	unprotected_pages = new bool[pageCount];
 	blocks_per_page = new std::set<RuntimeBlockInfo*>[pageCount];
 	bm_codeLocked = new u8[pageCount]();
-	codeBits.resize(pageCount);
 
 #ifdef DYNA_OPROF
 	oprofHandle=op_open_agent();
@@ -728,7 +708,7 @@ void RuntimeBlockInfo::Discard()
 			block_list.erase(this);
 			if (block_list.empty())
 			{
-				codeBits[page].reset();
+				memset(&bm_codeBits[page * (PAGE_SIZE / 64)], 0, PAGE_SIZE / 8);
 				// Deadcast: a page is locked while it holds a protected block, no longer: its stores go straight to
 				// RAM again (a page left locked sent every store to it through bm_CodeWrite for good)
 				if (!addrspace::virtmemEnabled() || bm_codeLocked[page] != 0)

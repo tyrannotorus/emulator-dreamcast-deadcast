@@ -3093,10 +3093,10 @@ private:
 		Ldr(x27, MemOperand(x16));
 	}
 
-	// Deadcast: in a store's stub without the MMU, main RAM in one of the window's aliases of it (P0, P1, P2) whose
-	// page holds no protected block (bm_codeLocked) stored through the window and on to the next op; anything
-	// else falls through to the handler. A store goes to its stub for good once it has written next to code
-	// (storeToStub): the page may lose its code since, and the store must not keep paying the handler for it.
+	// Deadcast: in a store's stub without the MMU, main RAM (at P0, P1, P2) where the 64 bytes around hold nothing of a
+	// protected block (bm_codeBits) stored through the RAM's next view, never locked (bm_CodeWrite), and on to the
+	// next op; anything else falls through to the handler. A store goes to its stub for good once it has written
+	// next to code (storeToStub), and Shenmue's matrices share their pages with code: over a million stores a second.
 	// w3 and x16 scratch.
 	void genStubRamStore(MmuAccess& access)
 	{
@@ -3106,12 +3106,13 @@ private:
 		Mov(x16, (1ull << 0x03) | (1ull << 0x23) | (1ull << 0x2B));
 		Lsr(x16, x16, x3);
 		Tbz(w16, 0, &handler);
-		Ubfx(w3, access.vaddr, 12, __builtin_ctz(RAM_MASK + 1) - 12);
-		Mov(x16, reinterpret_cast<uintptr_t>(&bm_codeLocked));
-		Ldr(x16, MemOperand(x16));
-		Ldrb(w16, MemOperand(x16, x3));
-		Cbnz(w16, &handler);
-		const MemOperand addr(x27, access.vaddr, UXTW);
+		Ubfx(w3, access.vaddr, 6, __builtin_ctz(RAM_MASK + 1) - 6);
+		Mov(x16, reinterpret_cast<uintptr_t>(bm_codeBits));
+		Ldr(x16, MemOperand(x16, x3, LSL, 3));
+		Cbnz(x16, &handler);
+		Ubfx(w3, access.vaddr, 0, __builtin_ctz(RAM_MASK + 1));
+		Mov(x16, reinterpret_cast<uintptr_t>(&mem_b[RAM_SIZE]));
+		const MemOperand addr(x16, x3);
 		switch (access.size)
 		{
 		case 1:
