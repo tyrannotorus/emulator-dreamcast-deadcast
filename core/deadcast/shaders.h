@@ -15,7 +15,7 @@ void save();
 bool remove(std::string& error);
 // a game's cache is open: the emulator plays it (not in a recomp module's host)
 bool available();
-// the game started with none saved: all are compiled as it first needs them
+// the game started with none saved
 bool noneSaved();
 
 }

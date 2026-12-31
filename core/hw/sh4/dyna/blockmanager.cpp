@@ -13,7 +13,6 @@
 #include <deque>
 #include <unordered_map>
 #include <unordered_set>
-#include <memory>
 #include "blockmanager.h"
 #include "ngen.h"
 
@@ -709,8 +708,7 @@ void RuntimeBlockInfo::Discard()
 			if (block_list.empty())
 			{
 				memset(&bm_codeBits[page * (PAGE_SIZE / 64)], 0, PAGE_SIZE / 8);
-				// Deadcast: a page is locked while it holds a protected block, no longer: its stores go straight to
-				// RAM again (a page left locked sent every store to it through bm_CodeWrite for good)
+				// Deadcast: a page is locked only while it holds a protected block
 				if (!addrspace::virtmemEnabled() || bm_codeLocked[page] != 0)
 					bm_UnlockPage(addr);
 			}

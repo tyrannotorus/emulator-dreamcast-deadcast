@@ -954,8 +954,7 @@ static u32 placeVertices(rend_context& ctx, const TranslucentStrip& s)
 }
 
 // The strips grouped, each group with its index in one polygon at the end of the context's list.
-// The strips of a group come from anywhere in the list, and the H700's GPU shades every vertex between the lowest and the
-// highest a draw names (Drawer::hintIndexRange): their vertices are placed side by side, so that those are the group's own.
+// On the H700 a group's vertices are placed side by side: its GPU shades every vertex between a draw's lowest and highest.
 // merge: strips drawn the same way that follow each other are merged, wherever they are on the screen
 static void groupStrips(rend_context& ctx, const std::vector<PolyParam>& polys, const Storage<TranslucentStrip>& strips, bool merge, bool sorted)
 {

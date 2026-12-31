@@ -140,7 +140,7 @@ bool bm_StoreToSlowPath(void *p);
 void bm_CodeWrite(u32 offset, u32 size, u64 data);
 // Deadcast: a word written as data next to code: never read into a constant (ssa.cpp)
 bool bm_IsDataWord(u32 offset);
-// Deadcast: a bit for each byte of RAM a protected block was compiled from or read into a constant (bm_CodeWrite's test)
+// Deadcast: a bit for each byte of RAM a protected block was compiled from or read into a constant
 extern u64 bm_codeBits[RAM_SIZE_MAX / 64];
 extern u8 *bm_codeLocked;
 static inline bool bm_IsCodeLocked(u32 offset) {

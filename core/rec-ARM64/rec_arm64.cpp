@@ -3093,11 +3093,9 @@ private:
 		Ldr(x27, MemOperand(x16));
 	}
 
-	// Deadcast: in a store's stub without the MMU, main RAM (at P0, P1, P2) where the 64 bytes around hold nothing of a
-	// protected block (bm_codeBits) stored through the RAM's next view, never locked (bm_CodeWrite), and on to the
-	// next op; anything else falls through to the handler. A store goes to its stub for good once it has written
-	// next to code (storeToStub), and Shenmue's matrices share their pages with code: over a million stores a second.
-	// w3 and x16 scratch.
+	// Deadcast: in a store's stub without the MMU, a store to main RAM (P0, P1, P2) goes straight there, through the
+	// RAM's next view (never locked), when its 64 bytes hold nothing of a protected block (bm_codeBits). Anything else
+	// falls through to the handler. w3 and x16 scratch.
 	void genStubRamStore(MmuAccess& access)
 	{
 		Label handler;

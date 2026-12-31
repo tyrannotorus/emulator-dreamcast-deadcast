@@ -30,7 +30,7 @@ public:
 	// the file deleted, the game going on with an empty cache; false with why
 	bool remove(std::string& error);
 	bool isOpen() const;
-	// the game started with none saved: no file, or one deleted
+	// the game started with none saved
 	bool noneSaved() const;
 	vk::UniquePipeline createGraphicsPipeline(const vk::GraphicsPipelineCreateInfo& info);
 
@@ -42,7 +42,7 @@ private:
 	mutable std::shared_mutex mutex;	// over cache, path and fileRead
 	vk::UniquePipelineCache cache;
 	std::string path;					// the game's file ("": no game's open)
-	bool fileRead = false;				// it was there, and the driver took its data
+	bool fileRead = false;				// it had data for this driver
 	std::atomic<size_t> savedSize { 0 };	// the size of the cache's data as read or last written
 	std::thread writer;
 };
